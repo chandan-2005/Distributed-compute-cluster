@@ -1,7 +1,7 @@
 #include <stdio.h>
 #include <string.h>
-#include <args.h>
-#include<discovery.h>
+#include "args.h"
+#include "discovery.h"
 
 int main(int argc, char *argv[]) {
 

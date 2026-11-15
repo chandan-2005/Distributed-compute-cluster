@@ -11,6 +11,7 @@ typedef struct {
 
     int discovery_port;
     int discovery_port_set;
+    
 } WorkerConfig;
 
 int parse_arguments(int argc, char *argv[],WorkerConfig *config);
