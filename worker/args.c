@@ -16,11 +16,11 @@ int parse_arguments(int argc, char *argv[], WorkerConfig *config) {
         }
 
         else if (strcmp(argv[i], "--cores") == 0 && i + 1 < argc) {
-            config->cores = atoi(argv[++i]);
+            config->cores = min(sysconf(_SC_NPROCESSORS_ONLN),atoi(argv[++i]));
         }
 
         else if (strcmp(argv[i], "--ram") == 0 && i + 1 < argc) {
-            config->ram_mb = atoi(argv[++i]);
+            config->ram_mb = min(sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE),atoi(argv[++i]));
         }
 
         else if (strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) {
