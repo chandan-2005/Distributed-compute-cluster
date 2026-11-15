@@ -1,7 +1,9 @@
-#include "proto.h"
+#include "protocol.h"
 #include <unistd.h>
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
+
 
 int read_full(int fd, void *buf, size_t n) {
     char *p = buf;
@@ -51,4 +53,14 @@ int send_msg2(int fd, uint32_t type,
     if (alen && write_full(fd, a, alen) < 0) return -1;
     if (blen && write_full(fd, b, blen) < 0) return -1;
     return 0;
+}
+
+int parse_msg(const char *buf, size_t len, msg_hdr_t *hdr, const void **payload) {
+    if (len < sizeof(msg_hdr_t)) return 0;
+    memcpy(hdr, buf, sizeof *hdr);
+    if (hdr->len > MAX_PAYLOAD_BYTES) return -1;
+    size_t total = sizeof *hdr + hdr->len;
+    if (len < total) return 0;
+    *payload = hdr->len ? buf + sizeof *hdr : NULL;
+    return (int)total;
 }

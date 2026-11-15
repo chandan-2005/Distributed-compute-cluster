@@ -210,4 +210,12 @@ int send_msg2(int fd, uint32_t type,
               const void *a, uint32_t alen,
               const void *b, uint32_t blen);
 
+#define DISCOVERY_REPLY_MAGIC "OSN_SCHEDULER"
+
+/* Non-blocking parse of one message from a byte buffer.
+   Returns total bytes consumed (header + payload), 0 if incomplete, -1 if corrupt.
+   *payload points inside buf (NULL if len == 0). It may be unaligned, so memcpy
+   into a local struct instead of casting. */
+int parse_msg(const char *buf, size_t len, msg_hdr_t *hdr, const void **payload);
+
 #endif
