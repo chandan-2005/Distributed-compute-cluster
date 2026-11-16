@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #define WAIT_TIME 2000
+#define scheduler_response_length 18
 
 int create_udp_socket(int discoveryPort)
 {
@@ -113,7 +114,7 @@ int create_udp_socket(int discoveryPort)
     return sockfd;
 }
 
-int broadcast_discovery(int udp_fd, int discoveryPort, const char *msg)
+int broadcast_discovery(int udp_fd, int discoveryPort, const char *msg, char *scheduler_ip, int *scheduler_port)
 {
     struct sockaddr_in broadcast_addr;
     memset(&broadcast_addr, 0, sizeof(broadcast_addr));
@@ -145,52 +146,73 @@ int broadcast_discovery(int udp_fd, int discoveryPort, const char *msg)
     pfd.fd = udp_fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
-
-    int ret = poll(&pfd, 1, WAIT_TIME);
-
-    if (ret < 0)
+    int total = 0;
+    while (total < scheduler_response_length)
     {
-        if (errno == EINTR)
+
+        int ret = poll(&pfd, 1, WAIT_TIME);
+
+        if (ret < 0)
         {
-            // poll interrupted by signal
-            return 0;
-        }
+            if (errno == EINTR)
+            {
+                // poll interrupted by signal
+                return 0;
+            }
 
-        perror("poll");
-        return -1;
-    }
-
-    if (ret == 0)
-    {
-        // No scheduler response within timeout
-        return -1;
-    }
-
-    if (pfd.revents & POLLIN)
-    {
-        ssize_t n = recvfrom(
-            udp_fd,
-            buffer,
-            sizeof(buffer) - 1,
-            0,
-            (struct sockaddr *)&scheduler_addr,
-            &scheduler_len);
-
-        if (n < 0)
-        {
-            perror("recvfrom");
+            perror("poll");
             return -1;
         }
 
-        buffer[n] = '\0';
+        if (ret == 0)
+        {
+            // No scheduler response within timeout
+            return -1;
+        }
+
+        if (pfd.revents & POLLIN)
+        {
+            ssize_t n = recvfrom(
+                udp_fd,
+                buffer,
+                sizeof(buffer) - 1,
+                0,
+                (struct sockaddr *)&scheduler_addr,
+                &scheduler_len);
+
+            if (n < 0)
+            {
+                perror("recvfrom");
+                return -1;
+            }
+
+            total = total + n;
+        }
+        buffer[scheduler_response_length] = '\0';
 
         // decode and store addr
+        char *sep = strchr(buffer, '|');
+
+        if (sep == NULL)
+        {
+            // Invalid message
+            return;
+        }
+        *sep = '\0';
+        *scheduler_ip = inet_ntoa(scheduler_addr.sin_addr);
+        if (strcmp(buffer, "replying_ip") != 0)
+        {
+            // Magic word verification failed
+            return;
+        }
+
+        *scheduler_port = atoi(sep + 1);
     }
 
     return 1;
 }
 
-int connect_to_scheduler(int schedulerPort,char* schedulerIp)
+int connect_to_scheduler(int schedulerPort, char *schedulerIp)
 {
     struct addrinfo hints;
     struct addrinfo *result;
@@ -207,16 +229,14 @@ int connect_to_scheduler(int schedulerPort,char* schedulerIp)
         schedulerIp,
         port_str,
         &hints,
-        &result
-    );
+        &result);
 
     if (status != 0)
     {
         fprintf(
             stderr,
             "getaddrinfo: %s\n",
-            gai_strerror(status)
-        );
+            gai_strerror(status));
 
         return -1;
     }
@@ -224,8 +244,7 @@ int connect_to_scheduler(int schedulerPort,char* schedulerIp)
     int sockfd = socket(
         result->ai_family,
         result->ai_socktype,
-        result->ai_protocol
-    );
+        result->ai_protocol);
 
     if (sockfd < 0)
     {
@@ -252,7 +271,8 @@ int connect_to_scheduler(int schedulerPort,char* schedulerIp)
 int tcp_listen(uint16_t port)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+    if (fd < 0)
+        return -1;
 
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
@@ -280,7 +300,8 @@ int set_nonblocking(int fd)
 char *read_file(const char *path, size_t *size_out)
 {
     FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
+    if (!f)
+        return NULL;
 
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);

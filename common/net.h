@@ -8,7 +8,7 @@
 
 int create_udp_socket(int discoveryPort);
 
-int broadcast_discovery(int udp_fd, int discoveryPort, const char *msg);
+int broadcast_discovery(int udp_fd, int discoveryPort, const char *msg,char *scheduler_ip, int *scheduler_port);
    
 
 

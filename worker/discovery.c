@@ -26,49 +26,39 @@
 #define ATTEMPTS 3
 #define WAIT_TIME 2
 
-int registration(int tcp_fd)
+int registration(int tcp_fd, const WorkerConfig *config)
 {
-    char specifications[1024];
+    char specifications[1024] = {0};
 
-    // create specifications message
-    //set correct length
-    int length = 1024;
+    int length = snprintf(
+        specifications,
+        sizeof(specifications),
+        "%d %d %d",
+        config->cores,
+        config->ram_mb,
+        config->gpu
+    );
+
+    if (length < 0 || length >= sizeof(specifications))
+        return -1;
+
     int sent = 0;
 
     while (sent < length)
     {
-        int n = send(tcp_fd, specifications + sent, length - sent, 0);
+        int n = send(tcp_fd, specifications + sent,
+                     length - sent, 0);
 
         if (n <= 0)
             return -1;
 
-        sent = sent + n;
+        sent += n;
     }
 
     return 1;
 }
 
-void create_job_listener(int tcp_fd)
-{
-    char buffer[1024];
 
-    // should handle receiving entire message
-    ssize_t n = recv(tcp_fd, buffer, sizeof(buffer) - 1, 0);
-
-    if (n > 0)
-    {
-        buffer[n] = '\0';
-        printf("Received: %s\n", buffer);
-    }
-    else if (n == 0)
-    {
-        printf("Scheduler disconnected\n");
-    }
-    else
-    {
-        perror("recv");
-    }
-}
 
 void discovery(WorkerConfig *config)
 {
@@ -84,7 +74,7 @@ void discovery(WorkerConfig *config)
         if (broadcast_discovery(
                 udp_fd,
                 config->discovery_port,
-                DISCOVERY_REQUEST) > 0)
+                DISCOVERY_REQUEST,config->scheduler_ip,&config->scheduler_port) > 0)
         {
             isBroadcasted = 1;
             break;
@@ -107,7 +97,7 @@ void discovery(WorkerConfig *config)
     if (tcp_fd < 0)
         return;
 
-    int st = registration(tcp_fd);
+    int st = registration(tcp_fd,config);
 
     if (st == -1)
     {
