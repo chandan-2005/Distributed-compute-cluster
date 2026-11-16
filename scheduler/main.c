@@ -11,6 +11,7 @@
 #include "common.h"
 #include "net.h"
 #include "state.h"
+#include "conn.h"
 
 static int udp_fd = -1, listen_fd = -1;
 static uint16_t tcp_port;
@@ -70,23 +71,40 @@ int main(int argc, char **argv) {
     log_line("SCHEDULER", "Started on port %d. Algorithm: %s", port, algo);
     log_line("SCHEDULER", "Discovery responder listening on UDP port %d.", disc_port);
     log_line("SCHEDULER", "Listening for incoming connections...");
+    conn_init();     
+        conn_init();                               /* add after the log lines */
 
     for (;;) {
-        struct pollfd pfds[2] = {
-            { listen_fd, POLLIN, 0 },
-            { udp_fd,    POLLIN, 0 },
-        };
-        int r = poll(pfds, 2, 500);          /* 500 ms tick */
+        struct pollfd pfds[2 + MAX_CONNS];
+        int map[2 + MAX_CONNS];                /* pfds index -> conn slot */
+        int n = 0;
+        pfds[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
+        pfds[n++] = (struct pollfd){ udp_fd,    POLLIN, 0 };
+        for (int i = 0; i < MAX_CONNS; i++) {
+            if (conns[i].fd < 0) continue;
+            short ev = POLLIN;
+            if (conns[i].out_sent < conns[i].out_len) ev |= POLLOUT;
+            map[n] = i;
+            pfds[n++] = (struct pollfd){ conns[i].fd, ev, 0 };
+        }
+        int r = poll(pfds, n, 500);
         if (r < 0 && errno != EINTR) { perror("poll"); break; }
-        if (pfds[1].revents & POLLIN) handle_discovery();
-        if (pfds[0].revents & POLLIN) {
-            int c = accept(listen_fd, NULL, NULL);
-            if (c >= 0) {
-                log_line("SCHEDULER", "New connection (fd %d)", c);
-                close(c);   /* TODO: register in the conn table (step 3) */
+        if (r > 0) {
+            if (pfds[1].revents & POLLIN) handle_discovery();
+            if (pfds[0].revents & POLLIN) conn_accept(listen_fd);
+            for (int k = 2; k < n; k++) {
+                int i = map[k];
+                if (conns[i].fd < 0) continue;
+                if (pfds[k].revents & (POLLERR | POLLNVAL)) { conn_close(i, "socket error"); continue; }
+                if (pfds[k].revents & (POLLIN | POLLHUP)) conn_on_readable(i);
+                if (conns[i].fd >= 0 && (pfds[k].revents & POLLOUT)) conn_on_writable(i);
             }
         }
-        /* TODO: scheduling pass, heartbeat checks, cron timers each tick */
+        /* flush replies queued this round without waiting a full tick */
+        for (int i = 0; i < MAX_CONNS; i++)
+            if (conns[i].fd >= 0 && conns[i].out_sent < conns[i].out_len)
+                conn_on_writable(i);
+        /* TODO: scheduling pass, heartbeat checks, cron timers */
     }
     return 0;
 }
