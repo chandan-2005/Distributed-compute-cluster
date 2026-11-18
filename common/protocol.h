@@ -210,7 +210,7 @@ int send_msg2(int fd, uint32_t type,
               const void *a, uint32_t alen,
               const void *b, uint32_t blen);
 
-#define DISCOVERY_REPLY_MAGIC "OSN_SCHEDULER"
+#define DISCOVERY_REPLY_MAGIC "REPLYING_IP"
 
 /* Non-blocking parse of one message from a byte buffer.
    Returns total bytes consumed (header + payload), 0 if incomplete, -1 if corrupt.

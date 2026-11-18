@@ -1,0 +1,53 @@
+#ifndef SCHED_STATE_H
+#define SCHED_STATE_H
+
+#include <stdint.h>
+#include "protocol.h"
+
+#define MAX_CONNS    256
+#define MAX_WORKERS  64
+#define MAX_JOBS     65536
+
+typedef enum { CONN_UNKNOWN, CONN_CLIENT, CONN_WORKER } conn_type_t;
+
+typedef struct {
+    int         fd;                 /* -1 = free slot */
+    conn_type_t type;
+    char        username[MAX_USERNAME_LEN];
+    uint32_t    worker_id;          /* if CONN_WORKER */
+    char       *inbuf;              /* grows as needed */
+    size_t      in_len, in_cap;
+    char       *outbuf;             /* pending bytes to send (POLLOUT) */
+    size_t      out_len, out_cap, out_sent;
+    uint32_t    following_job;      /* logs -f target, 0 = none */
+} conn_t;
+
+typedef struct {
+    uint32_t id;
+    int      conn_idx;              /* owning client's conn slot, -1 if gone */
+    char     owner[MAX_USERNAME_LEN];
+    char     path[MAX_PATH_LEN];
+    uint32_t cores, ram_mb, gpu, time_sec, prio;
+    uint32_t preemptible, group_id;
+    job_state_t state;
+    long long submit_ms;
+    uint32_t attempt;
+    uint32_t worker_id;             /* 0 = none */
+    uint32_t cur_ram_mb, peak_ram_mb, page_faults, cpu_time_ms;
+    char     reason[MAX_REASON_LEN];
+    /* later milestones: deps, output ring buffer, checkpoint, migrated_from */
+} job_t;
+
+typedef struct {
+    uint32_t id;
+    int      conn_idx;
+    worker_state_t state;
+    uint32_t cores_total, cores_free;
+    uint32_t ram_total, ram_free;
+    uint32_t gpu_total, gpu_free;
+    long long last_hb_ms;
+    uint32_t missed;
+    uint32_t cpu_load, running_jobs;
+} worker_t;
+
+#endif
