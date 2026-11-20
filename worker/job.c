@@ -8,42 +8,12 @@
 #include <arpa/inet.h>
 
 #include "job.h"
-
-#define HEADER_LEN 10
-#define MAX_BODY_LEN 1024
+#include "../common/log.h"
 
 #define JOB_BODY_LEN (sizeof(uint32_t) + MAX_PATH_LEN + \
                       (9 * sizeof(uint32_t)) + \
                       (2 * MAX_DEPS * sizeof(uint32_t)) + \
                       sizeof(uint32_t))
-
-static int recv_all(int fd, void *buffer, size_t length)
-{
-    size_t received = 0;
-    char *ptr = buffer;
-
-    while (received < length)
-    {
-        ssize_t n = recv(fd, ptr + received,
-                         length - received, 0);
-
-        if (n < 0)
-        {
-            if (errno == EINTR)
-                continue;
-
-            perror("recv");
-            return -1;
-        }
-
-        if (n == 0)
-            return 0;
-
-        received += (size_t)n;
-    }
-
-    return 1;
-}
 
 static uint32_t read_u32(const unsigned char **ptr)
 {
@@ -62,69 +32,19 @@ static void add_job(WorkerState *worker, Job *job)
     worker->job_count++;
 }
 
-void create_job_listener(int tcp_fd, WorkerState *worker)
+static int decode_job(WorkerState *worker,
+                      const unsigned char *body)
 {
-    char header[HEADER_LEN + 1];
-    unsigned char body[MAX_BODY_LEN];
-
-    // 1. Receive complete header
-    int result = recv_all(tcp_fd, header, HEADER_LEN);
-
-    if (result <= 0)
-    {
-        fprintf(stderr, "Failed to receive header\n");
-        return;
-    }
-
-    header[HEADER_LEN] = '\0';
-
-    // 2. Validate message type and header
-    if (header[0] != 'J' || header[1] != '|')
-    {
-        fprintf(stderr, "Invalid message header\n");
-        return;
-    }
-
-    for (int i = 2; i < HEADER_LEN; i++)
-    {
-        if (header[i] < '0' || header[i] > '9')
-        {
-            fprintf(stderr, "Invalid body length field\n");
-            return;
-        }
-    }
-
-    char *endptr;
-    errno = 0;
-
-    unsigned long body_length = strtoul(header + 2, &endptr, 10);
-
-    if (errno != 0 || *endptr != '\0' ||
-        body_length > MAX_BODY_LEN ||
-        body_length != JOB_BODY_LEN)
-    {
-        fprintf(stderr, "Invalid job body length\n");
-        return;
-    }
-
-    // 3. Receive complete body
-    result = recv_all(tcp_fd, body, body_length);
-
-    if (result <= 0)
-    {
-        fprintf(stderr, "Incomplete job body received\n");
-        return;
-    }
-
-    // 4. Decode body
     const unsigned char *ptr = body;
 
     Job *job = calloc(1, sizeof(Job));
 
-    if (job == NULL)
+    if (!job)
     {
-        perror("calloc");
-        return;
+        log_line("[WORKER %d]",
+                 "Memory allocation failed while receiving job.",
+                 worker->worker_id);
+        return -1;
     }
 
     job->job_id = read_u32(&ptr);
@@ -145,11 +65,7 @@ void create_job_listener(int tcp_fd, WorkerState *worker)
     job->ndeps       = read_u32(&ptr);
 
     if (job->ndeps > MAX_DEPS)
-    {
-        fprintf(stderr, "Invalid dependency count\n");
-        free(job);
-        return;
-    }
+        goto invalid;
 
     for (int i = 0; i < MAX_DEPS; i++)
         job->dep_ids[i] = read_u32(&ptr);
@@ -160,54 +76,170 @@ void create_job_listener(int tcp_fd, WorkerState *worker)
     job->ndep_groups = read_u32(&ptr);
 
     if (job->ndep_groups > MAX_DEPS)
-    {
-        fprintf(stderr, "Invalid dependency group count\n");
-        free(job);
-        return;
-    }
+        goto invalid;
 
-    // 5. Initialize execution fields
     job->pid = -1;
     job->output_fd = -1;
     job->status = JOB_RECEIVED;
 
-    // The path is the executable path for now.
     job->executable_path = strdup(job->path);
 
-    if (job->executable_path == NULL)
-    {
-        perror("strdup");
-        free(job);
-        return;
-    }
+    if (!job->executable_path)
+        goto allocation_error;
 
-    // No separate arguments in the current protocol.
     job->argv = calloc(2, sizeof(char *));
 
-    if (job->argv == NULL)
-    {
-        perror("calloc");
-        free(job->executable_path);
-        free(job);
-        return;
-    }
+    if (!job->argv)
+        goto allocation_error;
 
     job->argv[0] = strdup(job->path);
 
-    if (job->argv[0] == NULL)
-    {
-        perror("strdup");
-        free(job->argv);
-        free(job->executable_path);
-        free(job);
-        return;
-    }
+    if (!job->argv[0])
+        goto allocation_error;
 
     job->argc = 1;
 
-    // 6. Add to worker's job list
     add_job(worker, job);
 
-    printf("[WORKER %d] Job %u received and added to job list\n",
-           worker->worker_id, job->job_id);
+    log_line("[WORKER %d]",
+             "Job %u received and added to job list (RECEIVED).",
+             worker->worker_id, job->job_id);
+
+    return 1;
+
+invalid:
+    log_line("[WORKER %d]",
+             "Invalid job fields received.",
+             worker->worker_id);
+
+    free(job);
+    return -1;
+
+allocation_error:
+    log_line("[WORKER %d]",
+             "Memory allocation failed while preparing job.",
+             worker->worker_id);
+
+    free(job->argv ? job->argv[0] : NULL);
+    free(job->argv);
+    free(job->executable_path);
+    free(job);
+
+    return -1;
+}
+
+static int process_frames(WorkerState *worker)
+{
+    while (worker->rx_used >= HEADER_LEN)
+    {
+        unsigned char *buffer = worker->rx_buffer;
+
+        if (buffer[0] != 'J' || buffer[1] != '|')
+        {
+            log_line("[WORKER %d]",
+                     "Invalid message header received.",
+                     worker->worker_id);
+            return -1;
+        }
+
+        char header[HEADER_LEN + 1];
+
+        memcpy(header, buffer, HEADER_LEN);
+        header[HEADER_LEN] = '\0';
+
+        for (int i = 2; i < HEADER_LEN; i++)
+        {
+            if (header[i] < '0' || header[i] > '9')
+            {
+                log_line("[WORKER %d]",
+                         "Non-numeric job frame length.",
+                         worker->worker_id);
+                return -1;
+            }
+        }
+
+        char *endptr;
+        errno = 0;
+
+        unsigned long body_length =
+            strtoul(header + 2, &endptr, 10);
+
+        if (errno != 0 ||
+            *endptr != '\0' ||
+            body_length > MAX_BODY_LEN ||
+            body_length != JOB_BODY_LEN)
+        {
+            log_line("[WORKER %d]",
+                     "Invalid job body length.",
+                     worker->worker_id);
+            return -1;
+        }
+
+        size_t frame_length = HEADER_LEN + body_length;
+
+        if (worker->rx_used < frame_length)
+            return 1;
+
+        if (decode_job(worker, buffer + HEADER_LEN) < 0)
+            return -1;
+
+        worker->rx_used -= frame_length;
+
+        memmove(worker->rx_buffer,
+                worker->rx_buffer + frame_length,
+                worker->rx_used);
+    }
+
+    return 1;
+}
+
+int create_job_listener(WorkerState *worker)
+{
+    while (1)
+    {
+        if (process_frames(worker) < 0)
+            return -1;
+
+        size_t available =
+            MAX_FRAME_LEN - worker->rx_used;
+
+        if (available == 0)
+        {
+            log_line("[WORKER %d]",
+                     "Receive buffer full. Cannot accept more data.",
+                     worker->worker_id);
+            return -1;
+        }
+
+        ssize_t n = recv(worker->scheduler_fd,
+                         worker->rx_buffer + worker->rx_used,
+                         available,
+                         MSG_DONTWAIT);
+
+        if (n > 0)
+        {
+            worker->rx_used += (size_t)n;
+            continue;
+        }
+
+        if (n == 0)
+        {
+            log_line("[WORKER %d]",
+                     "Scheduler closed the connection.",
+                     worker->worker_id);
+            return 0;
+        }
+
+        if (errno == EINTR)
+            continue;
+
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return 1;
+
+        log_line("[WORKER %d]",
+                 "Socket receive failed: %s.",
+                 worker->worker_id, strerror(errno));
+
+        return -1;
+    }
 }

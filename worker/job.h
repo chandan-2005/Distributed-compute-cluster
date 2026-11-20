@@ -1,11 +1,15 @@
-
 #ifndef JOB_H
 #define JOB_H
 
 #include <stdint.h>
 #include <sys/types.h>
+#include <stddef.h>
 
 #include "common/protocol.h"  // MAX_PATH_LEN, MAX_DEPS
+
+#define HEADER_LEN 10
+#define MAX_BODY_LEN 1024
+#define MAX_FRAME_LEN (HEADER_LEN + MAX_BODY_LEN)
 
 typedef enum {
     JOB_RECEIVED,
@@ -54,8 +58,13 @@ typedef struct {
     int worker_id;
     int scheduler_fd;
 
+    // Received jobs
     Job *jobs;
     int job_count;
+
+    // TCP receive state
+    unsigned char rx_buffer[MAX_FRAME_LEN];
+    size_t rx_used;
 
 } WorkerState;
 

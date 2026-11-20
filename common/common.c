@@ -10,16 +10,7 @@
 
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
 
-void log_line(const char *tag, const char *fmt, ...) {
-    char ts[16];
-    time_t t = time(NULL); struct tm tmv; localtime_r(&t, &tmv);
-    strftime(ts, sizeof ts, "%H:%M:%S", &tmv);
-    pthread_mutex_lock(&log_mu);
-    printf("[%s] [%s] ", ts, tag);
-    va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap);
-    printf("\n"); fflush(stdout);
-    pthread_mutex_unlock(&log_mu);
-}
+
 
 long long now_ms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
