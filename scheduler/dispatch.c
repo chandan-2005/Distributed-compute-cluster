@@ -45,6 +45,13 @@ void dispatch_msg(int idx, const msg_hdr_t *h, const void *p) {
     switch (h->type) {
     case MSG_LOGIN:      handle_login(idx, h, p); break;
     case MSG_W_REGISTER: handle_register(idx, h, p); break;
+    case MSG_SUBMIT: handle_submit(idx, h, p); break;
+    case MSG_NODES:
+    case MSG_STATUS:
+        if (c->type != CONN_CLIENT) { conn_close(idx, "command before login"); return; }
+        if (h->type == MSG_NODES) handle_nodes(idx);
+        else handle_status(idx, h, p);
+        break;
     default:
         if (c->type == CONN_UNKNOWN) { conn_close(idx, "message before login"); return; }
         log_line("SCHEDULER", "Unhandled message type %u", h->type);
