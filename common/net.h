@@ -3,18 +3,19 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include "common.h"
-#include "../worker/args.h"
 
 int create_udp_socket(int discoveryPort);
 
-int broadcast_discovery(int udp_fd, int discoveryPort, const char *msg,char *scheduler_ip, int *scheduler_port);
-   
+int broadcast_discovery(
+    int udp_fd,
+    int discoveryPort,
+    const char *msg,
+    char *scheduler_ip,
+    size_t scheduler_ip_size,
+    int *scheduler_port
+);
 
-
-int connect_to_scheduler(int schedulerPort,char* schedulerIp);
-
-int tcp_listen(uint16_t port);
+int connect_to_scheduler(int schedulerPort, char *schedulerIp);
 
 int set_nonblocking(int fd);
 

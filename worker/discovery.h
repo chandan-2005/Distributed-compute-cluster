@@ -3,5 +3,5 @@
 #include "args.h"
 
 
-void discovery(WorkerConfig *config);
+int discovery(WorkerConfig *config,WorkerState *worker);
 #endif
