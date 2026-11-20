@@ -1,7 +1,7 @@
 #include <string.h>
 #include "common.h"
 #include "conn.h"
-
+#include "jobs.h"
 static uint32_t next_wid = 1001;
 
 static void handle_login(int idx, const msg_hdr_t *h, const void *p) {
@@ -56,4 +56,94 @@ void on_conn_closed(int idx) {
         ? log_line("SCHEDULER", "Worker %u disconnected", conns[idx].worker_id)
         : (void)0;
     /* TODO: mark worker DEAD and rescue its jobs (Milestone 2) */
+}
+
+static void handle_submit(int idx, const msg_hdr_t *h, const void *p) {
+    conn_t *c = &conns[idx];
+    if (c->type != CONN_CLIENT) { conn_close(idx, "submit before login"); return; }
+    if (h->len != sizeof(submit_req_t)) { conn_close(idx, "bad submit size"); return; }
+    submit_req_t r;
+    memcpy(&r, p, sizeof r);
+    r.path[MAX_PATH_LEN - 1] = '\0';
+
+    submit_reply_t rep;
+    memset(&rep, 0, sizeof rep);
+
+    const char *err = NULL;
+    if (r.path[0] == '\0')                       err = "missing binary";
+    else if (r.cores == 0)                       err = "-cores must be at least 1";
+    else if (r.ram_mb == 0)                      err = "-ram must be at least 1";
+    else if (r.time_sec == 0)                    err = "-time must be at least 1";
+    else if (r.prio < 1 || r.prio > 3)           err = "-prio must be 1, 2 or 3";
+    else if (r.every_sec != 0 || r.ndeps != 0 || r.ndep_groups != 0)
+                                                 err = "not supported yet";   /* Milestone 3 */
+    else if (next_job_id > MAX_JOBS)             err = "job table full";
+
+    if (err) {
+        rep.ok = SUBMIT_INVALID;
+        safe_strcpy(rep.msg, sizeof rep.msg, err);
+        conn_queue(idx, MSG_SUBMIT_REPLY, &rep, sizeof rep, NULL, 0);
+        return;
+    }
+    if (queue_len() >= QUEUE_CAPACITY) {
+        rep.ok = SUBMIT_QUEUE_FULL;
+        safe_strcpy(rep.msg, sizeof rep.msg, "QUEUE_FULL");
+        conn_queue(idx, MSG_SUBMIT_REPLY, &rep, sizeof rep, NULL, 0);
+        log_line("SCHEDULER", "Submit from %s rejected: QUEUE_FULL", c->username);
+        return;
+    }
+
+    job_t *j = &jobs[next_job_id - 1];
+    memset(j, 0, sizeof *j);
+    j->id = next_job_id++;
+    j->conn_idx = idx;
+    safe_strcpy(j->owner, sizeof j->owner, c->username);
+    safe_strcpy(j->path, sizeof j->path, r.path);
+    j->cores = r.cores; j->ram_mb = r.ram_mb; j->gpu = r.gpu;
+    j->time_sec = r.time_sec; j->prio = r.prio;
+    j->preemptible = r.preemptible; j->group_id = r.group_id;
+    j->state = JOB_QUEUED;
+    j->submit_ms = now_ms();
+
+    rep.ok = SUBMIT_OK;
+    rep.job_id = j->id;
+    conn_queue(idx, MSG_SUBMIT_REPLY, &rep, sizeof rep, NULL, 0);
+    log_line("SCHEDULER", "Job %u SUBMITTED by %s", j->id, j->owner);
+    /* TODO: trigger a scheduling pass here (next step) */
+}
+
+static void handle_nodes(int idx) {
+    node_info_t list[MAX_WORKERS];
+    uint32_t n = 0;
+    for (int i = 0; i < nworkers; i++) {
+        worker_t *w = &workers[i];
+        list[n++] = (node_info_t){
+            w->id, w->state,
+            w->cores_free, w->cores_total,
+            w->ram_free, w->ram_total,
+            w->gpu_free, w->gpu_total,
+            w->running_jobs };
+    }
+    nodes_reply_t hdr = { n };
+    conn_queue(idx, MSG_NODES_REPLY, &hdr, sizeof hdr, list, n * sizeof list[0]);
+}
+
+static void handle_status(int idx, const msg_hdr_t *h, const void *p) {
+    if (h->len != sizeof(id_req_t)) { conn_close(idx, "bad status size"); return; }
+    id_req_t q; memcpy(&q, p, sizeof q);
+
+    status_reply_t s;
+    memset(&s, 0, sizeof s);
+    job_t *j = job_find(q.id);
+    if (j) {
+        s.found = 1;
+        s.job_id = j->id; s.state = j->state; s.attempt = j->attempt;
+        s.worker_id = j->worker_id;
+        safe_strcpy(s.owner, sizeof s.owner, j->owner);
+        s.cores = j->cores; s.ram_mb = j->ram_mb; s.gpu = j->gpu; s.prio = j->prio;
+        s.cur_ram_mb = j->cur_ram_mb; s.peak_ram_mb = j->peak_ram_mb;
+        s.page_faults = j->page_faults; s.cpu_time_ms = j->cpu_time_ms;
+        safe_strcpy(s.reason, sizeof s.reason, j->reason);
+    }
+    conn_queue(idx, MSG_STATUS_REPLY, &s, sizeof s, NULL, 0);
 }
