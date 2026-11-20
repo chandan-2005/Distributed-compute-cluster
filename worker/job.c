@@ -6,7 +6,6 @@
 #include <string.h>
 #include <errno.h>
 #include <arpa/inet.h>
-
 #include "job.h"
 
 #define HEADER_LEN 10
