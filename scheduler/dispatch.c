@@ -2,6 +2,7 @@
 #include "common.h"
 #include "conn.h"
 #include "jobs.h"
+#include "scheduler.h"
 static uint32_t next_wid = 1001;
 
 static void handle_login(int idx, const msg_hdr_t *h, const void *p) {
@@ -38,6 +39,7 @@ static void handle_register(int idx, const msg_hdr_t *h, const void *p) {
     conn_queue(idx, MSG_S_REGISTER_OK, &ok, sizeof ok, NULL, 0);
     log_line("SCHEDULER", "Worker %u connected. Cores: %u, RAM: %uMB, GPU: %u",
              w->id, r.cores, r.ram_mb, r.gpu);
+    schedule_pass();   /* try to assign jobs to this new worker */
 }
 
 void dispatch_msg(int idx, const msg_hdr_t *h, const void *p) {
@@ -46,6 +48,8 @@ void dispatch_msg(int idx, const msg_hdr_t *h, const void *p) {
     case MSG_LOGIN:      handle_login(idx, h, p); break;
     case MSG_W_REGISTER: handle_register(idx, h, p); break;
     case MSG_SUBMIT: handle_submit(idx, h, p); break;
+    case MSG_W_JOB_DONE:  sched_job_done(idx, h, p); break;
+    case MSG_W_HEARTBEAT: sched_heartbeat(idx, h, p); break;
     case MSG_NODES:
     case MSG_STATUS:
         if (c->type != CONN_CLIENT) { conn_close(idx, "command before login"); return; }
@@ -59,10 +63,17 @@ void dispatch_msg(int idx, const msg_hdr_t *h, const void *p) {
 }
 
 void on_conn_closed(int idx) {
-    conns[idx].type == CONN_WORKER
-        ? log_line("SCHEDULER", "Worker %u disconnected", conns[idx].worker_id)
-        : (void)0;
-    /* TODO: mark worker DEAD and rescue its jobs (Milestone 2) */
+    conn_t *c = &conns[idx];
+    if (c->type == CONN_WORKER) {
+        for (int i = 0; i < nworkers; i++)
+            if (workers[i].id == c->worker_id && workers[i].state != WORKER_DEAD) {
+                workers[i].state = WORKER_DEAD;
+                log_line("SCHEDULER", "Worker %u -> DEAD (connection lost)", workers[i].id);
+                /* TODO M2: RUNNING -> LOST -> QUEUED for its jobs */
+            }
+    }
+    for (uint32_t i = 0; i + 1 < next_job_id; i++)
+        if (jobs[i].conn_idx == idx) jobs[i].conn_idx = -1;
 }
 
 static void handle_submit(int idx, const msg_hdr_t *h, const void *p) {
@@ -111,12 +122,13 @@ static void handle_submit(int idx, const msg_hdr_t *h, const void *p) {
     j->preemptible = r.preemptible; j->group_id = r.group_id;
     j->state = JOB_QUEUED;
     j->submit_ms = now_ms();
+    j->queued_ms = j->submit_ms;
 
     rep.ok = SUBMIT_OK;
     rep.job_id = j->id;
     conn_queue(idx, MSG_SUBMIT_REPLY, &rep, sizeof rep, NULL, 0);
     log_line("SCHEDULER", "Job %u SUBMITTED by %s", j->id, j->owner);
-    /* TODO: trigger a scheduling pass here (next step) */
+    schedule_pass();   /* try to assign this new job to a worker */
 }
 
 static void handle_nodes(int idx) {
