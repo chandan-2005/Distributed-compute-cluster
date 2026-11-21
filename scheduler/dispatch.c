@@ -2,8 +2,11 @@
 #include "common.h"
 #include "conn.h"
 #include "jobs.h"
-#include "scheduler.h"
+#include "schedule.h"
 static uint32_t next_wid = 1001;
+static void handle_submit(int idx, const msg_hdr_t *h, const void *p);
+static void handle_nodes(int idx);
+static void handle_status(int idx, const msg_hdr_t *h, const void *p);
 
 static void handle_login(int idx, const msg_hdr_t *h, const void *p) {
     conn_t *c = &conns[idx];

@@ -38,7 +38,7 @@ void job_event(const job_t *j, const char *fmt, ...) {
     conn_t *c = &conns[j->conn_idx];
     if (c->fd < 0 || c->type != CONN_CLIENT || strcmp(c->username, j->owner) != 0)
         return;
-        event_t e;
+    event_t e;
     memset(&e, 0, sizeof e);
     e.job_id = j->id;
     int off = snprintf(e.text, sizeof e.text, "[Event] ");

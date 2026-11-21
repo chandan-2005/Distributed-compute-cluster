@@ -12,6 +12,9 @@
 #include "net.h"
 #include "state.h"
 #include "conn.h"
+#include "jobs.h"
+#include "schedule.h"
+
 
 static int udp_fd = -1, listen_fd = -1;
 static uint16_t tcp_port;
@@ -61,7 +64,7 @@ int main(int argc, char **argv) {
     for (int i = 3; i + 1 < argc; i++)
         if (!strcmp(argv[i], "-discovery-port")) disc_port = atoi(argv[++i]);
     if (port <= 0 || port > 65535) { fprintf(stderr, "Bad port\n"); return 1; }
-
+        sched_use_priority = !strcmp(algo, "PRIORITY");
     tcp_port = (uint16_t)port;
     listen_fd = tcp_listen(tcp_port);
     if (listen_fd < 0) { perror("listen"); return 1; }
@@ -72,7 +75,7 @@ int main(int argc, char **argv) {
     log_line("SCHEDULER", "Discovery responder listening on UDP port %d.", disc_port);
     log_line("SCHEDULER", "Listening for incoming connections...");
     conn_init();     
-        conn_init();                               /* add after the log lines */
+                              
 
     for (;;) {
         struct pollfd pfds[2 + MAX_CONNS];
@@ -104,7 +107,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < MAX_CONNS; i++)
             if (conns[i].fd >= 0 && conns[i].out_sent < conns[i].out_len)
                 conn_on_writable(i);
-        /* TODO: scheduling pass, heartbeat checks, cron timers */
+        schedule_pass();
     }
     return 0;
 }
