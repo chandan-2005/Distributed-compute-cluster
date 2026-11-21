@@ -30,7 +30,8 @@ static int registration(int tcp_fd, const WorkerConfig *config)
     );
 
     if (length < 0 || (size_t)length >= sizeof(specifications)) {
-        log_line("[WORKER]", "Registration specifications are too large");
+        log_line("[WORKER]",
+                 "Registration specifications are too large");
         return -1;
     }
 
@@ -48,13 +49,15 @@ static int registration(int tcp_fd, const WorkerConfig *config)
             if (errno == EINTR)
                 continue;
 
-            log_line("[WORKER]", "Registration send failed: %s",
+            log_line("[WORKER]",
+                     "Registration failed: %s",
                      strerror(errno));
             return -1;
         }
 
         if (n == 0) {
-            log_line("[WORKER]", "Scheduler closed connection during registration");
+            log_line("[WORKER]",
+                     "Scheduler closed connection during registration");
             return -1;
         }
 
@@ -66,25 +69,34 @@ static int registration(int tcp_fd, const WorkerConfig *config)
 
 int discovery(WorkerConfig *config, WorkerState *worker)
 {
-    if (!config || !worker)
+    if (config == NULL || worker == NULL)
         return -1;
 
-    /*
-     * Preserve the configured scheduler address.
-     * It is used if UDP discovery does not find a scheduler.
-     */
     char discovered_ip[INET_ADDRSTRLEN] = {0};
     int discovered_port = 0;
 
-    char *scheduler_ip = config->scheduler_ip;
-    int scheduler_port = config->scheduler_port;
-
-    int udp_fd = create_udp_socket(config->discovery_port);
+    char *scheduler_ip = NULL;
+    int scheduler_port = 0;
 
     int found = 0;
 
+    /*
+     * STEP 1: Always attempt UDP discovery first.
+     */
+
+    log_line("[WORKER]", "Attempting UDP scheduler discovery...");
+
+    int udp_fd = create_udp_socket(config->discovery_port);
+
     if (udp_fd >= 0) {
+
         for (int attempt = 1; attempt <= ATTEMPTS; attempt++) {
+
+            log_line("[WORKER]",
+                     "UDP discovery attempt %d/%d",
+                     attempt,
+                     ATTEMPTS);
+
             int result = broadcast_discovery(
                 udp_fd,
                 config->discovery_port,
@@ -99,76 +111,100 @@ int discovery(WorkerConfig *config, WorkerState *worker)
                 break;
             }
 
-            log_line(
-                "[WORKER]",
-                "UDP discovery attempt %d/%d failed",
-                attempt,
-                ATTEMPTS
-            );
+            if (result < 0) {
+                log_line("[WORKER]",
+                         "UDP discovery attempt %d failed",
+                         attempt);
+            } else {
+                log_line("[WORKER]",
+                         "No scheduler response on attempt %d",
+                         attempt);
+            }
         }
 
         close(udp_fd);
     } else {
-        log_line("[WORKER]", "Could not create UDP discovery socket");
+        log_line("[WORKER]",
+                 "Unable to create UDP discovery socket: %s",
+                 strerror(errno));
     }
 
+    /*
+     * STEP 2: Use discovered address if successful.
+     */
+
     if (found) {
+
         scheduler_ip = discovered_ip;
         scheduler_port = discovered_port;
 
-        log_line(
-            "[WORKER]",
-            "Scheduler found via UDP at %s:%d",
-            scheduler_ip,
-            scheduler_port
-        );
-    } else {
-        /*
-         * Fallback to the scheduler address supplied in
-         * the worker configuration.
-         */
-        if (scheduler_ip == NULL || scheduler_ip[0] == '\0' ||
-            scheduler_port <= 0 || scheduler_port > 65535) {
-            log_line(
-                "[WORKER]",
-                "UDP discovery failed and no valid fallback address was provided"
-            );
+        log_line("[WORKER]",
+                 "Scheduler discovered via UDP: %s:%d",
+                 scheduler_ip,
+                 scheduler_port);
+    }
+
+    /*
+     * STEP 3: Otherwise use command-line fallback.
+     */
+
+    else {
+
+        if (config->scheduler_ip == NULL ||
+            config->scheduler_ip[0] == '\0' ||
+            config->scheduler_port <= 0 ||
+            config->scheduler_port > 65535) {
+
+            log_line("[WORKER]",
+                     "Discovery failed and no valid fallback address was provided");
+
             return -1;
         }
 
-        log_line(
-            "[WORKER]",
-            "UDP discovery failed; falling back to configured address %s:%d",
-            scheduler_ip,
-            scheduler_port
-        );
+        scheduler_ip = config->scheduler_ip;
+        scheduler_port = config->scheduler_port;
+
+        log_line("[WORKER]",
+                 "No discovery reply, using fallback %s:%d",
+                 scheduler_ip,
+                 scheduler_port);
     }
 
-    int tcp_fd = connect_to_scheduler(scheduler_port, scheduler_ip);
+    /*
+     * STEP 4: Establish TCP connection.
+     */
+
+    int tcp_fd = connect_to_scheduler(
+        scheduler_port,
+        scheduler_ip
+    );
 
     if (tcp_fd < 0) {
-        log_line(
-            "[WORKER]",
-            "Unable to connect to scheduler at %s:%d",
-            scheduler_ip,
-            scheduler_port
-        );
+
+        log_line("[WORKER]",
+                 "Unable to connect to scheduler at %s:%d",
+                 scheduler_ip,
+                 scheduler_port);
+
         return -1;
     }
 
-    log_line(
-        "[WORKER]",
-        "Connected to scheduler at %s:%d",
-        scheduler_ip,
-        scheduler_port
-    );
+    log_line("[WORKER]",
+             "Connected to scheduler at %s:%d",
+             scheduler_ip,
+             scheduler_port);
+
+    /*
+     * STEP 5: Register worker resources.
+     */
 
     if (registration(tcp_fd, config) < 0) {
         close(tcp_fd);
         return -1;
     }
 
-    log_line("[WORKER]", "Registration specifications sent successfully");
+    log_line("[WORKER]",
+             "Registration specifications sent successfully");
 
     worker->scheduler_fd = tcp_fd;
 
