@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -10,15 +11,233 @@
 #include <sys/wait.h>
 #include <time.h>
 
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
+
+#include "worker.h"
 #include "args.h"
 #include "execution.h"
 #include "discovery.h"
 #include "job.h"
+#include "../common/protocol.h"
 #include "../common/common.h"
 #include "../common/net.h"
 #include "../common/log.h"
 
-#define MONITOR_INTERVAL 500
+#define MONITOR_INTERVAL        500   /* poll timeout, ms                 */
+#define OUTPUT_INTERVAL_MS      450   /* forward new output about this often */
+#define OUTPUT_CHUNK            8192
+#define OUTPUT_MAX_PER_TICK     (64 * 1024)
+#define RECONNECT_TRIES         3
+#define RECONNECT_DELAY_SEC     2
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void handle_stop_signal(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
+
+// --------------------------------------------------
+// Reporting to the scheduler
+// --------------------------------------------------
+
+static int send_output_chunk(WorkerState *worker,
+                             uint32_t job_id,
+                             const char *data,
+                             uint32_t len)
+{
+    output_chunk_t hdr;
+
+    hdr.job_id = job_id;
+    hdr.len = len;
+
+    return send_msg2(worker->scheduler_fd, MSG_W_OUTPUT,
+                     &hdr, sizeof(hdr),
+                     data, len);
+}
+
+/*
+ * Sends whatever has been appended to output.log since the last call.
+ * drain_all = 0: at most OUTPUT_MAX_PER_TICK bytes (periodic forwarding).
+ * drain_all = 1: everything that is left (the job has ended).
+ * Returns -1 only if the scheduler connection failed.
+ */
+static int forward_output(WorkerState *worker, Job *job, int drain_all)
+{
+    if (job->output_fd < 0)
+        return 0;
+
+    char buffer[OUTPUT_CHUNK];
+    size_t budget = drain_all ? SIZE_MAX : OUTPUT_MAX_PER_TICK;
+
+    while (budget > 0) {
+        size_t want = sizeof(buffer);
+
+        if (want > budget)
+            want = budget;
+
+        ssize_t n = pread(job->output_fd, buffer, want,
+                          job->output_offset);
+
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+
+            log_worker(worker->worker_id,
+                       "Job %u: cannot read output: %s",
+                       job->job_id, strerror(errno));
+            return 0;
+        }
+
+        if (n == 0)
+            break;
+
+        if (send_output_chunk(worker, job->job_id,
+                              buffer, (uint32_t)n) < 0)
+            return -1;
+
+        job->output_offset += n;
+
+        if (!drain_all)
+            budget -= (size_t)n;
+    }
+
+    return 0;
+}
+
+static int report_job_done(WorkerState *worker, Job *job)
+{
+    job_done_t done;
+
+    memset(&done, 0, sizeof(done));
+
+    done.job_id = job->job_id;
+    done.final_state = (job->status == WJOB_COMPLETED) ? JOB_COMPLETED
+                                                       : JOB_FAILED;
+    done.exit_code = job->exit_code;
+    done.term_signal = job->term_signal;
+    done.peak_ram_mb = job->peak_ram_mb;
+
+    snprintf(done.diagnosis, sizeof(done.diagnosis), "%s",
+             job->diagnosis);
+
+    return send_msg(worker->scheduler_fd, MSG_W_JOB_DONE,
+                    &done, sizeof(done));
+}
+
+/*
+ * Last step of a job's life: send the remaining output, send the final
+ * report, delete /tmp/osn_job_<id> and forget the job.
+ */
+static int finalize_job(WorkerState *worker, Job *job)
+{
+    if (forward_output(worker, job, 1) < 0)
+        return -1;
+
+    if (report_job_done(worker, job) < 0)
+        return -1;
+
+    log_worker(worker->worker_id,
+               "Job %u final report sent (%s).",
+               job->job_id,
+               job->status == WJOB_COMPLETED ? "COMPLETED" : "FAILED");
+
+    cleanup_job_directory(job);
+    remove_job(worker, job);
+
+    return 0;
+}
+
+// --------------------------------------------------
+// Crash diagnosis
+// --------------------------------------------------
+
+static const char *signal_description(int sig)
+{
+    switch (sig) {
+    case SIGSEGV: return "SIGSEGV - Segmentation Fault";
+    case SIGFPE:  return "SIGFPE - Floating Point Exception";
+    case SIGABRT: return "SIGABRT - Aborted";
+    case SIGBUS:  return "SIGBUS - Bus Error";
+    case SIGILL:  return "SIGILL - Illegal Instruction";
+    case SIGKILL: return "SIGKILL - Killed";
+    case SIGTERM: return "SIGTERM - Terminated";
+    case SIGINT:  return "SIGINT - Interrupted";
+    case SIGHUP:  return "SIGHUP - Hangup";
+    case SIGPIPE: return "SIGPIPE - Broken Pipe";
+    case SIGXCPU: return "SIGXCPU - CPU Time Limit Exceeded";
+    case SIGXFSZ: return "SIGXFSZ - File Size Limit Exceeded";
+    default:      return "Unknown signal";
+    }
+}
+
+/* Turns a waitpid() status into the job's final state + diagnosis. */
+static void record_exit(WorkerState *worker, Job *job, int status)
+{
+    if (WIFEXITED(status)) {
+
+        job->exit_code = WEXITSTATUS(status);
+        job->term_signal = 0;
+
+        if (job->exit_code == 0) {
+            job->status = WJOB_COMPLETED;
+            job->diagnosis[0] = '\0';
+
+            log_worker(worker->worker_id,
+                       "Job %u RUNNING -> COMPLETED",
+                       job->job_id);
+            return;
+        }
+
+        job->status = WJOB_FAILED;
+
+        if (job->exit_code == 127)
+            snprintf(job->diagnosis, sizeof(job->diagnosis),
+                     "Exited with code 127 (command not found)");
+        else if (job->exit_code == 126)
+            snprintf(job->diagnosis, sizeof(job->diagnosis),
+                     "Exited with code 126 (job could not be set up: "
+                     "permissions, limits or privilege drop failed)");
+        else
+            snprintf(job->diagnosis, sizeof(job->diagnosis),
+                     "Exited with code %d", job->exit_code);
+    }
+    else if (WIFSIGNALED(status)) {
+
+        int sig = WTERMSIG(status);
+
+        job->status = WJOB_FAILED;
+        job->exit_code = -1;
+        job->term_signal = sig;
+
+        if (job->kill_reason == KILL_TIMEOUT || sig == SIGXCPU)
+            snprintf(job->diagnosis, sizeof(job->diagnosis),
+                     "Wall-clock timeout exceeded (%us limit)",
+                     job->time_sec);
+        else if (job->kill_reason == WORKER_KILL_MEMORY)
+            snprintf(job->diagnosis, sizeof(job->diagnosis),
+                     "Memory limit exceeded (%uMB limit)",
+                     job->ram_mb);
+        else
+            snprintf(job->diagnosis, sizeof(job->diagnosis),
+                     "Terminated by signal %d (%s)",
+                     sig, signal_description(sig));
+    }
+    else {
+        job->status = WJOB_FAILED;
+        job->exit_code = -1;
+        job->term_signal = 0;
+        snprintf(job->diagnosis, sizeof(job->diagnosis),
+                 "Job ended abnormally");
+    }
+
+    log_worker(worker->worker_id,
+               "Job %u RUNNING -> FAILED (%s)",
+               job->job_id, job->diagnosis);
+}
 
 // --------------------------------------------------
 // Handle incoming scheduler messages
@@ -26,38 +245,27 @@
 
 int handle_scheduler_message(WorkerState *worker)
 {
-    Job *old_head = worker->jobs;
-
     int result = create_job_listener(worker);
 
     if (result <= 0)
         return result;
 
     /*
-     * Newly received jobs are inserted at the head
-     * of the linked list.
-     *
-     * Execute every job received during this call.
+     * A job is RECEIVED once its assignment (and, for files, its binary)
+     * has fully arrived.  Start every such job.  Jobs still waiting for
+     * their binary are left alone until it shows up.
      */
 
-    Job *job = worker->jobs;
+    for (Job *job = worker->jobs; job != NULL; job = job->next) {
 
-    while (job != NULL && job != old_head) {
+        if (job->status == WJOB_RECEIVED) {
 
-        if (job->status == JOB_RECEIVED) {
-
-            log_line("[WORKER]",
-                     "Job %u received; starting execution",
-                     job->job_id);
-
-            if (execute_job(job,worker->worker_id) < 0) {
-                log_line("[WORKER]",
-                         "Job %u failed to start",
-                         job->job_id);
+            if (execute_job(job, worker->worker_id) < 0) {
+                log_worker(worker->worker_id,
+                           "Job %u failed to start",
+                           job->job_id);
             }
         }
-
-        job = job->next;
     }
 
     return 1;
@@ -67,16 +275,61 @@ int handle_scheduler_message(WorkerState *worker)
 // Monitor child processes
 // --------------------------------------------------
 
-void monitor_jobs(WorkerState *worker)
+/* Wall-clock deadline (all platforms) and RSS limit (macOS only). */
+static void enforce_limits(WorkerState *worker, Job *job, long long now)
 {
+    if (job->kill_reason != 0)
+        return;   /* already killed, waiting to be reaped */
+
+    if (job->time_sec > 0 &&
+        now - job->start_ms >= (long long)job->time_sec * 1000) {
+
+        job->kill_reason = KILL_TIMEOUT;
+
+        log_worker(worker->worker_id,
+                   "Job %u exceeded its %us wall-clock limit.",
+                   job->job_id, job->time_sec);
+
+        kill_job_process(job, worker->worker_id);
+        return;
+    }
+
+#ifdef __APPLE__
+    /* macOS ignores RLIMIT_AS, so watch resident memory instead. */
+    struct proc_taskinfo info;
+
+    int n = proc_pidinfo(job->pid, PROC_PIDTASKINFO, 0,
+                         &info, sizeof(info));
+
+    if (n == (int)sizeof(info) &&
+        info.pti_resident_size >
+            (uint64_t)job->ram_mb * 1024ULL * 1024ULL) {
+
+        job->kill_reason = WORKER_KILL_MEMORY;
+
+        log_worker(worker->worker_id,
+                   "Job %u exceeded its %uMB memory limit.",
+                   job->job_id, job->ram_mb);
+
+        kill_job_process(job, worker->worker_id);
+    }
+#endif
+}
+
+/* Returns -1 only if the scheduler connection failed. */
+int monitor_jobs(WorkerState *worker)
+{
+    long long now = now_ms();
     Job *job = worker->jobs;
 
     while (job != NULL) {
 
-        if (job->pid > 0 &&
-            job->status == JOB_RUNNING) {
+        /* finalize_job() may free the node, so remember the next one. */
+        Job *next = job->next;
 
-            int status;
+        if (job->status == WJOB_RUNNING && job->pid > 0) {
+
+            int status = 0;
 
             pid_t result = waitpid(
                 job->pid,
@@ -86,56 +339,56 @@ void monitor_jobs(WorkerState *worker)
 
             if (result == job->pid) {
 
-                if (WIFEXITED(status) &&
-                    WEXITSTATUS(status) == 0) {
-
-                    job->status = JOB_COMPLETED;
-
-                    log_line("[WORKER]",
-                             "Job %u RUNNING -> COMPLETED",
-                             job->job_id);
-                }
-                else {
-
-                    job->status = JOB_FAILED;
-
-                    if (WIFEXITED(status)) {
-                        log_line("[WORKER]",
-                                 "Job %u RUNNING -> FAILED (exit code %d)",
-                                 job->job_id,
-                                 WEXITSTATUS(status));
-                    }
-                    else if (WIFSIGNALED(status)) {
-                        log_line("[WORKER]",
-                                 "Job %u RUNNING -> FAILED (signal %d)",
-                                 job->job_id,
-                                 WTERMSIG(status));
-                    }
-                    else {
-                        log_line("[WORKER]",
-                                 "Job %u RUNNING -> FAILED",
-                                 job->job_id);
-                    }
-                }
-
+                record_exit(worker, job, status);
                 job->pid = -1;
             }
             else if (result < 0 && errno != EINTR) {
 
-                log_line("[WORKER]",
-                         "waitpid failed for job %u: %s",
-                         job->job_id,
-                         strerror(errno));
+                int saved = errno;
+
+                job->status = WJOB_FAILED;
+                job->exit_code = -1;
+                job->pid = -1;
+
+                snprintf(job->diagnosis, sizeof(job->diagnosis),
+                         "Lost track of job process (%s)",
+                         strerror(saved));
+
+                log_worker(worker->worker_id,
+                           "waitpid failed for job %u: %s",
+                           job->job_id, strerror(saved));
+            }
+            else if (result == 0) {
+
+                enforce_limits(worker, job, now);
             }
 
-            // TODO:
-            // Check wall-clock deadline.
-            // Forward newly generated output.
-            // Send completion message.
+            // TODO (Milestone 2):
+            // Collect live telemetry for heartbeats.
         }
 
-        job = job->next;
+        if (job->status == WJOB_RUNNING) {
+
+            /* Forward newly written output roughly every 500 ms. */
+            if (now - job->last_output_check_ms >= OUTPUT_INTERVAL_MS) {
+
+                job->last_output_check_ms = now;
+
+                if (forward_output(worker, job, 0) < 0)
+                    return -1;
+            }
+        }
+        else if (job->status == WJOB_COMPLETED ||
+                 job->status == WJOB_FAILED) {
+
+            if (finalize_job(worker, job) < 0)
+                return -1;
+        }
+
+        job = next;
     }
+
+    return 0;
 }
 
 // --------------------------------------------------
@@ -156,28 +409,43 @@ void send_heartbeat(WorkerState *worker)
 
 void handle_admin_commands(WorkerState *worker)
 {
-    (void)worker;
+    char buffer[256];
 
-    // TODO:
-    // Read commands from stdin.
-    // Handle graceful draining.
+    /*
+     * Always consume the input: leaving it unread would make poll()
+     * return immediately forever (busy loop).
+     */
+    ssize_t n = read(STDIN_FILENO, buffer, sizeof(buffer));
+
+    if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+        worker->stdin_open = 0;   /* EOF or closed stdin: stop polling it */
+        return;
+    }
+
+    // TODO (Milestone 2):
+    // Parse "drain" and start graceful draining.
 }
 
 // --------------------------------------------------
 // Main Worker event loop
 // --------------------------------------------------
 
-void worker_event_loop(WorkerState *worker)
+/*
+ * Returns 0 if the scheduler connection was lost (caller reconnects),
+ * 1 if the worker was asked to stop, -1 on a fatal local error.
+ */
+int worker_event_loop(WorkerState *worker)
 {
     struct pollfd fds[2];
 
-    while (1) {
+    while (!g_stop) {
 
         fds[0].fd = worker->scheduler_fd;
         fds[0].events = POLLIN;
         fds[0].revents = 0;
 
-        fds[1].fd = STDIN_FILENO;
+        /* A negative fd is ignored by poll(). */
+        fds[1].fd = worker->stdin_open ? STDIN_FILENO : -1;
         fds[1].events = POLLIN;
         fds[1].revents = 0;
 
@@ -192,11 +460,11 @@ void worker_event_loop(WorkerState *worker)
             if (errno == EINTR)
                 continue;
 
-            log_line("[WORKER]",
-                     "poll failed: %s",
-                     strerror(errno));
+            log_worker(worker->worker_id,
+                       "poll failed: %s",
+                       strerror(errno));
 
-            break;
+            return -1;
         }
 
         // Scheduler communication
@@ -206,39 +474,95 @@ void worker_event_loop(WorkerState *worker)
 
             if (result <= 0) {
 
-                log_line("[WORKER]",
-                         "Scheduler connection lost or protocol error");
+                log_worker(worker->worker_id,
+                           "Scheduler connection lost or protocol error");
 
-                break;
+                return 0;
             }
         }
 
         // Scheduler connection failure
-        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        else if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
 
-            log_line("[WORKER]",
-                     "Scheduler connection lost");
+            log_worker(worker->worker_id,
+                       "Scheduler connection lost");
 
-            // TODO:
-            // Kill running jobs.
-            // Close old socket.
-            // Rediscover scheduler.
-            // Reconnect and register with a new Worker ID.
-
-            break;
+            return 0;
         }
 
         // Admin commands
-        if (fds[1].revents & POLLIN) {
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLNVAL)) {
             handle_admin_commands(worker);
         }
 
         // Monitor running jobs
-        monitor_jobs(worker);
+        if (monitor_jobs(worker) < 0) {
+
+            log_worker(worker->worker_id,
+                       "Scheduler connection lost while reporting");
+
+            return 0;
+        }
 
         // TODO:
         // Schedule and send heartbeats.
+        // send_heartbeat(worker);
     }
+
+    return 1;
+}
+
+// --------------------------------------------------
+// Connection teardown
+// --------------------------------------------------
+
+/*
+ * Called whenever the connection ends: running jobs are killed (their
+ * scheduler is gone), every job directory is removed, and the socket is
+ * closed.  A reconnect registers as a brand-new worker.
+ */
+static void shutdown_connection(WorkerState *worker)
+{
+    for (Job *job = worker->jobs; job != NULL; job = job->next) {
+
+        if (job->pid > 0) {
+
+            kill_job_process(job, worker->worker_id);
+
+            while (waitpid(job->pid, NULL, 0) < 0 && errno == EINTR)
+                ;
+
+            job->pid = -1;
+        }
+
+        cleanup_job_directory(job);
+    }
+
+    free_all_jobs(worker);
+
+    if (worker->scheduler_fd >= 0) {
+        close(worker->scheduler_fd);
+        worker->scheduler_fd = -1;
+    }
+
+    worker->rx_used = 0;
+    worker->worker_id = -1;
+}
+
+static void setup_signals(void)
+{
+    struct sigaction action;
+
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = handle_stop_signal;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;   /* no SA_RESTART: poll() must wake up */
+
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+
+    /* A dead scheduler must give send() an error, not kill the worker. */
+    signal(SIGPIPE, SIG_IGN);
 }
 
 // --------------------------------------------------
@@ -252,34 +576,86 @@ int main(int argc, char *argv[])
     if (parse_arguments(argc, argv, &config) != 0)
         return 1;
 
+    setup_signals();
+
+    if (geteuid() != 0) {
+        log_worker(-1,
+                   "WARNING: Not running as root. Jobs will run without "
+                   "privilege dropping (run with sudo to enable it).");
+    }
+
     WorkerState worker = {
         .worker_id = -1,
         .scheduler_fd = -1,
         .jobs = NULL,
         .job_count = 0,
-        .rx_used = 0
+        .rx_buffer = NULL,
+        .rx_used = 0,
+        .rx_cap = 0,
+        .stdin_open = 1
     };
 
-    
+    int exit_code = 0;
+    int connected_before = 0;
 
-    int tcp_fd = discovery(&config, &worker);
+    for (;;) {
 
-    if (tcp_fd < 0) {
+        /*
+         * The first connection gets a single discovery round.  After a
+         * lost connection, keep trying for a while: the scheduler may be
+         * restarting.
+         */
+        int tries = connected_before ? RECONNECT_TRIES : 1;
+        int tcp_fd = -1;
 
-        log_line("[WORKER]",
-                 "Unable to discover or connect to scheduler. Exiting.");
+        for (int t = 0; t < tries && !g_stop; t++) {
 
-        return 1;
+            tcp_fd = discovery(&config, &worker);
+
+            if (tcp_fd >= 0)
+                break;
+
+            if (t + 1 < tries)
+                sleep(RECONNECT_DELAY_SEC);
+        }
+
+        if (g_stop)
+            break;
+
+        if (tcp_fd < 0) {
+
+            log_worker(-1,
+                       "Unable to discover or connect to scheduler. "
+                       "Exiting.");
+
+            exit_code = 1;
+            break;
+        }
+
+        connected_before = 1;
+
+        log_worker(worker.worker_id, "Waiting for jobs...");
+
+        int result = worker_event_loop(&worker);
+
+        if (result == 1)
+            log_worker(worker.worker_id,
+                       "Stop requested. Killing running jobs and "
+                       "exiting.");
+
+        shutdown_connection(&worker);
+
+        if (result != 0) {
+            exit_code = (result < 0) ? 1 : 0;
+            break;
+        }
+
+        log_worker(-1, "Connection lost. Looking for the scheduler "
+                       "again...");
     }
 
-    worker.scheduler_fd = tcp_fd;
+    shutdown_connection(&worker);
+    free(worker.rx_buffer);
 
-    log_line("[WORKER]", "Worker event loop started");
-
-    worker_event_loop(&worker);
-
-    if (worker.scheduler_fd >= 0)
-        close(worker.scheduler_fd);
-
-    return 0;
+    return exit_code;
 }

@@ -1,5 +1,6 @@
 #include "net.h"
 #include "log.h"
+#include "protocol.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <strings.h>
 
 #include <poll.h>
 #include <stdint.h>
@@ -99,6 +101,67 @@ int create_udp_socket(int discoveryPort)
     }
 
     return sockfd;
+}
+
+/*
+ * Accepts either reply format:
+ *   1. discovery_reply_t from protocol.h  { magic[16]; uint32_t tcp_port; }
+ *   2. text "replying_ip|<port>"
+ * Returns 0 and sets *port_out on success, -1 if the datagram is not a
+ * scheduler reply.  buf must be NUL-terminated at buf[len].
+ */
+static int parse_discovery_reply(const char *buf, size_t len, int *port_out)
+{
+    if (len >= sizeof(discovery_reply_t)) {
+        discovery_reply_t reply;
+
+        memcpy(&reply, buf, sizeof(reply));
+        reply.magic[sizeof(reply.magic) - 1] = '\0';
+
+        if (strcasecmp(reply.magic, DISCOVERY_REPLY_MAGIC) == 0) {
+            uint32_t port = reply.tcp_port;
+
+            if (port == 0 || port > 65535)
+                port = ntohl(port);   /* sender used network byte order */
+
+            if (port == 0 || port > 65535)
+                return -1;
+
+            *port_out = (int)port;
+            return 0;
+        }
+    }
+
+    char copy[1024];
+
+    snprintf(copy, sizeof(copy), "%s", buf);
+
+    char *separator = strchr(copy, '|');
+
+    if (separator == NULL)
+        return -1;
+
+    *separator = '\0';
+
+    if (strcasecmp(copy, RESPONSE_MAGIC) != 0)
+        return -1;
+
+    char *port_text = separator + 1;
+
+    if (*port_text == '\0')
+        return -1;
+
+    char *endptr;
+    errno = 0;
+
+    long parsed_port = strtol(port_text, &endptr, 10);
+
+    if (errno != 0 || *endptr != '\0' ||
+        parsed_port <= 0 || parsed_port > 65535)
+        return -1;
+
+    *port_out = (int)parsed_port;
+    return 0;
 }
 
 int broadcast_discovery(
@@ -193,33 +256,9 @@ int broadcast_discovery(
 
         buffer[n] = '\0';
 
-        /*
-         * Expected response:
-         * replying_ip|<port>
-         */
+        int parsed_port;
 
-        char *separator = strchr(buffer, '|');
-
-        if (separator == NULL)
-            continue;
-
-        *separator = '\0';
-
-        if (strcmp(buffer, RESPONSE_MAGIC) != 0)
-            continue;
-
-        char *port_text = separator + 1;
-
-        if (*port_text == '\0')
-            continue;
-
-        char *endptr;
-        errno = 0;
-
-        long parsed_port = strtol(port_text, &endptr, 10);
-
-        if (errno != 0 || *endptr != '\0' ||
-            parsed_port <= 0 || parsed_port > 65535)
+        if (parse_discovery_reply(buffer, (size_t)n, &parsed_port) < 0)
             continue;
 
         char ip_buffer[INET_ADDRSTRLEN];
@@ -240,7 +279,7 @@ int broadcast_discovery(
         if (written < 0 || (size_t)written >= scheduler_ip_size)
             return -1;
 
-        *scheduler_port = (int)parsed_port;
+        *scheduler_port = parsed_port;
 
         return 1;
     }

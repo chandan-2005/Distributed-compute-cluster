@@ -5,49 +5,64 @@
 #include <sys/types.h>
 #include <stddef.h>
 
-#include "common/protocol.h"  // MAX_PATH_LEN, MAX_DEPS
+#include "../common/protocol.h"  /* MAX_PATH_LEN, SHA_FIELD_LEN, MAX_REASON_LEN, ... */
 
-#define HEADER_LEN 10
-#define MAX_BODY_LEN 1024
-#define MAX_FRAME_LEN (HEADER_LEN + MAX_BODY_LEN)
-
+/*
+ * Worker-side job states.  Prefixed with WJOB_ so they do not clash with
+ * the scheduler-side job_state_t values (JOB_RUNNING, ...) in protocol.h.
+ */
 typedef enum {
-    JOB_RECEIVED,
-    JOB_STARTING,
-    JOB_RUNNING,
-    JOB_COMPLETED,
-    JOB_FAILED
+    WJOB_RECEIVED,         /* fully assigned, ready to fork            */
+    WJOB_WAITING_BINARY,   /* assignment received, binary still coming */
+    WJOB_STARTING,
+    WJOB_RUNNING,
+    WJOB_COMPLETED,        /* exited with code 0, report pending       */
+    WJOB_FAILED            /* failed for any reason, report pending    */
 } JobStatus;
+
+/* Extra kill reason used only inside the worker (protocol.h has 1..4). */
+#define WORKER_KILL_MEMORY 100
 
 typedef struct Job {
     uint32_t job_id;
     pid_t pid;
+    uint32_t attempt;
 
     // Executable information
-    char *executable_path;
-    char **argv;
+    char *executable_path;      /* what is passed to execvp()            */
+    char **argv;                /* NULL-terminated                       */
     int argc;
 
-    // Submission requirements
-    char path[MAX_PATH_LEN];
+    // Submission requirements (from MSG_S_ASSIGN_JOB)
+    char path[MAX_PATH_LEN];    /* file name or command name             */
     uint32_t cores;
     uint32_t ram_mb;
     uint32_t gpu;
     uint32_t time_sec;
     uint32_t prio;
-
-    // Advanced scheduling fields
     uint32_t preemptible;
-    uint32_t every_sec;
-    uint32_t group_id;
-    uint32_t ndeps;
-    uint32_t dep_ids[MAX_DEPS];
-    uint32_t ndep_groups;
-    uint32_t dep_groups[MAX_DEPS];
+
+    // Binary transfer
+    int is_file;                /* 0 = PATH command, nothing is copied   */
+    char sha[SHA_FIELD_LEN];
+    char exec_name[MAX_PATH_LEN];   /* file name inside the job dir      */
+    unsigned char *binary;      /* received bytes, until written to disk */
+    size_t binary_size;
 
     // Runtime information
-    int output_fd;
+    char job_dir[64];           /* /tmp/osn_job_<JobID>                  */
+    int output_fd;              /* read side of output.log               */
     JobStatus status;
+    off_t output_offset;
+    long long last_output_check_ms;
+    long long start_ms;         /* wall-clock start, for the -time limit */
+    int kill_reason;            /* 0 = not killed by the worker          */
+
+    // Result (filled in when the job ends)
+    int exit_code;
+    int term_signal;
+    uint32_t peak_ram_mb;
+    char diagnosis[MAX_REASON_LEN];
 
     // Linked list
     struct Job *next;
@@ -55,17 +70,33 @@ typedef struct Job {
 } Job;
 
 typedef struct {
-    int worker_id;
+    int worker_id;              /* -1 until the scheduler assigns one    */
     int scheduler_fd;
 
     // Received jobs
     Job *jobs;
     int job_count;
 
-    // TCP receive state
-    unsigned char rx_buffer[MAX_FRAME_LEN];
+    // TCP receive state (grows to fit large binaries)
+    unsigned char *rx_buffer;
     size_t rx_used;
+    size_t rx_cap;
+
+    // stdin (admin commands) still usable?
+    int stdin_open;
 
 } WorkerState;
+
+/*
+ * Reads everything currently available on the scheduler socket and
+ * handles every complete message.
+ * Returns 1 = ok (socket drained), 0 = scheduler closed, -1 = error.
+ */
+int create_job_listener(WorkerState *worker);
+
+Job *find_job(WorkerState *worker, uint32_t job_id);
+void remove_job(WorkerState *worker, Job *job);   /* unlink + free */
+void free_job(Job *job);
+void free_all_jobs(WorkerState *worker);
 
 #endif

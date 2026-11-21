@@ -1,4 +1,5 @@
 #include "args.h"
+#include "../common/protocol.h"   /* DEFAULT_DISCOVERY_PORT */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,10 @@
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #endif
+
+#define USAGE \
+    "Usage: ./worker [<scheduler_ip> <scheduler_port>] -cores <num> " \
+    "-ram <MB> [-gpu <num>] [-discovery-port <port>]\n"
 
 static int parse_integer(const char *value, int *result)
 {
@@ -118,9 +123,15 @@ static int clamp_resources(WorkerConfig *config)
         config->ram_mb = clamped_ram;
     }
 
+    /* gpu is only a counter: never clamped. */
+
     return 0;
 }
 
+/*
+ * ./worker [<scheduler_ip> <scheduler_port>] -cores <num> -ram <MB>
+ *          [-gpu <num>] [-discovery-port <port>]
+ */
 int parse_arguments(int argc, char *argv[], WorkerConfig *config)
 {
     if (!config)
@@ -131,32 +142,26 @@ int parse_arguments(int argc, char *argv[], WorkerConfig *config)
     config->cores = 0;
     config->ram_mb = 0;
     config->gpu = 0;
-    config->discovery_port = 0;
+    config->discovery_port = DEFAULT_DISCOVERY_PORT;
     config->discovery_port_set = 0;
 
-    int scheduler_ip_set = 0;
-    int scheduler_port_set = 0;
+    int i = 1;
 
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--scheduler-ip") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
-                fprintf(stderr, "Missing scheduler IP\n");
-                return -1;
-            }
-
-            config->scheduler_ip = argv[++i];
-            scheduler_ip_set = 1;
+    /* Optional fallback address: the first two arguments, if the first
+     * one is not a flag. */
+    if (i < argc && argv[i][0] != '-') {
+        if (i + 1 >= argc ||
+            parse_port(argv[i + 1], &config->scheduler_port) < 0) {
+            fprintf(stderr, "Invalid or missing scheduler port\n" USAGE);
+            return -1;
         }
-        else if (strcmp(argv[i], "--scheduler-port") == 0) {
-            if (i + 1 >= argc ||
-                parse_port(argv[++i], &config->scheduler_port) < 0) {
-                fprintf(stderr, "Invalid scheduler port\n");
-                return -1;
-            }
 
-            scheduler_port_set = 1;
-        }
-        else if (strcmp(argv[i], "--cores") == 0) {
+        config->scheduler_ip = argv[i];
+        i += 2;
+    }
+
+    for (; i < argc; i++) {
+        if (strcmp(argv[i], "-cores") == 0) {
             if (i + 1 >= argc ||
                 parse_integer(argv[++i], &config->cores) < 0 ||
                 config->cores <= 0) {
@@ -164,7 +169,7 @@ int parse_arguments(int argc, char *argv[], WorkerConfig *config)
                 return -1;
             }
         }
-        else if (strcmp(argv[i], "--ram") == 0) {
+        else if (strcmp(argv[i], "-ram") == 0) {
             if (i + 1 >= argc ||
                 parse_integer(argv[++i], &config->ram_mb) < 0 ||
                 config->ram_mb <= 0) {
@@ -172,14 +177,14 @@ int parse_arguments(int argc, char *argv[], WorkerConfig *config)
                 return -1;
             }
         }
-        else if (strcmp(argv[i], "--gpu") == 0) {
+        else if (strcmp(argv[i], "-gpu") == 0) {
             if (i + 1 >= argc ||
                 parse_integer(argv[++i], &config->gpu) < 0) {
                 fprintf(stderr, "Invalid GPU value\n");
                 return -1;
             }
         }
-        else if (strcmp(argv[i], "--discovery-port") == 0) {
+        else if (strcmp(argv[i], "-discovery-port") == 0) {
             if (i + 1 >= argc ||
                 parse_port(argv[++i], &config->discovery_port) < 0) {
                 fprintf(stderr, "Invalid discovery port\n");
@@ -189,21 +194,16 @@ int parse_arguments(int argc, char *argv[], WorkerConfig *config)
             config->discovery_port_set = 1;
         }
         else {
-            fprintf(stderr, "Unknown or incomplete argument: %s\n",
+            fprintf(stderr, "Unknown or incomplete argument: %s\n" USAGE,
                     argv[i]);
             return -1;
         }
     }
 
-    if (scheduler_ip_set != scheduler_port_set) {
-        fprintf(stderr,
-                "Fallback requires both --scheduler-ip and --scheduler-port\n");
-        return -1;
-    }
-
     if (config->cores <= 0 || config->ram_mb <= 0) {
         fprintf(stderr,
-                "Both --cores and --ram must be specified and positive\n");
+                "Both -cores and -ram must be specified and positive\n"
+                USAGE);
         return -1;
     }
 

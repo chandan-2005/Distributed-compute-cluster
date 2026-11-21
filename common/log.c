@@ -4,7 +4,14 @@
 
 #include "log.h"
 
-void log_line(const char *component, const char *format, ...)
+static void vlog_line(const char *component,
+                      const char *format,
+                      va_list args)
+    __attribute__((format(printf, 2, 0)));
+
+static void vlog_line(const char *component,
+                      const char *format,
+                      va_list args)
 {
     time_t now = time(NULL);
     struct tm time_info;
@@ -20,13 +27,34 @@ void log_line(const char *component, const char *format, ...)
            time_info.tm_sec,
            component);
 
-    va_list args;
-    va_start(args, format);
     vprintf(format, args);
-    va_end(args);
 
     printf("\n");
     fflush(stdout);
 
     funlockfile(stdout);
+}
+
+void log_line(const char *component, const char *format, ...)
+{
+    va_list args;
+
+    va_start(args, format);
+    vlog_line(component, format, args);
+    va_end(args);
+}
+
+void log_worker(int worker_id, const char *format, ...)
+{
+    char tag[32];
+    va_list args;
+
+    if (worker_id >= 0)
+        snprintf(tag, sizeof(tag), "[WORKER %d]", worker_id);
+    else
+        snprintf(tag, sizeof(tag), "[WORKER]");
+
+    va_start(args, format);
+    vlog_line(tag, format, args);
+    va_end(args);
 }

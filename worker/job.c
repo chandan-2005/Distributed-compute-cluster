@@ -4,25 +4,49 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <errno.h>
-#include <arpa/inet.h>
 
 #include "job.h"
 #include "../common/log.h"
 
-#define JOB_BODY_LEN (sizeof(uint32_t) + MAX_PATH_LEN + \
-                      (9 * sizeof(uint32_t)) + \
-                      (2 * MAX_DEPS * sizeof(uint32_t)) + \
-                      sizeof(uint32_t))
+#define RX_INITIAL_CAPACITY   (64 * 1024)
+#define RX_MIN_FREE           4096
+#define RX_SHRINK_THRESHOLD   (1024 * 1024)
+#define RX_LIMIT              (sizeof(msg_hdr_t) + (size_t)MAX_PAYLOAD_BYTES)
 
-static uint32_t read_u32(const unsigned char **ptr)
+// --------------------------------------------------
+// Job list helpers
+// --------------------------------------------------
+
+void free_job(Job *job)
 {
-    uint32_t value;
+    if (!job)
+        return;
 
-    memcpy(&value, *ptr, sizeof(value));
-    *ptr += sizeof(value);
+    if (job->output_fd >= 0)
+        close(job->output_fd);
 
-    return ntohl(value);
+    if (job->argv) {
+        for (int i = 0; i < job->argc; i++)
+            free(job->argv[i]);
+
+        free(job->argv);
+    }
+
+    free(job->executable_path);
+    free(job->binary);
+    free(job);
+}
+
+Job *find_job(WorkerState *worker, uint32_t job_id)
+{
+    for (Job *job = worker->jobs; job != NULL; job = job->next) {
+        if (job->job_id == job_id)
+            return job;
+    }
+
+    return NULL;
 }
 
 static void add_job(WorkerState *worker, Job *job)
@@ -32,188 +56,366 @@ static void add_job(WorkerState *worker, Job *job)
     worker->job_count++;
 }
 
-static int decode_job(WorkerState *worker,
-                      const unsigned char *body)
+void remove_job(WorkerState *worker, Job *job)
 {
-    const unsigned char *ptr = body;
+    Job **link = &worker->jobs;
 
-    Job *job = calloc(1, sizeof(Job));
+    while (*link != NULL) {
+        if (*link == job) {
+            *link = job->next;
+            worker->job_count--;
+            free_job(job);
+            return;
+        }
 
-    if (!job)
-    {
-        log_line("[WORKER %d]",
-                 "Memory allocation failed while receiving job.",
-                 worker->worker_id);
+        link = &(*link)->next;
+    }
+}
+
+void free_all_jobs(WorkerState *worker)
+{
+    Job *job = worker->jobs;
+
+    while (job != NULL) {
+        Job *next = job->next;
+        free_job(job);
+        job = next;
+    }
+
+    worker->jobs = NULL;
+    worker->job_count = 0;
+}
+
+// --------------------------------------------------
+// Message handlers
+// --------------------------------------------------
+
+/* Keeps only the final path component so a name can never escape the job dir. */
+static void make_exec_name(const char *name, char *out, size_t size)
+{
+    const char *base = strrchr(name, '/');
+
+    base = base ? base + 1 : name;
+
+    if (*base == '\0' ||
+        strcmp(base, ".") == 0 ||
+        strcmp(base, "..") == 0 ||
+        strcmp(base, "output.log") == 0)
+        base = "job_binary";
+
+    snprintf(out, size, "%s", base);
+}
+
+static int handle_assign(WorkerState *worker,
+                         const void *payload,
+                         uint32_t len)
+{
+    if (len != sizeof(assign_job_t)) {
+        log_worker(worker->worker_id,
+                   "Invalid job assignment size (%u bytes).", len);
         return -1;
     }
 
-    job->job_id = read_u32(&ptr);
+    assign_job_t msg;
 
-    memcpy(job->path, ptr, MAX_PATH_LEN);
-    ptr += MAX_PATH_LEN;
+    memcpy(&msg, payload, sizeof(msg));
 
-    job->path[MAX_PATH_LEN - 1] = '\0';
+    msg.path[MAX_PATH_LEN - 1] = '\0';
+    msg.sha[SHA_FIELD_LEN - 1] = '\0';
 
-    job->cores       = read_u32(&ptr);
-    job->ram_mb      = read_u32(&ptr);
-    job->gpu         = read_u32(&ptr);
-    job->time_sec    = read_u32(&ptr);
-    job->prio        = read_u32(&ptr);
-    job->preemptible = read_u32(&ptr);
-    job->every_sec   = read_u32(&ptr);
-    job->group_id    = read_u32(&ptr);
-    job->ndeps       = read_u32(&ptr);
+    if (find_job(worker, msg.job_id) != NULL) {
+        log_worker(worker->worker_id,
+                   "Job %u assigned twice; duplicate ignored.",
+                   msg.job_id);
+        return 0;
+    }
 
-    if (job->ndeps > MAX_DEPS)
-        goto invalid;
+    Job *job = calloc(1, sizeof(Job));
 
-    for (int i = 0; i < MAX_DEPS; i++)
-        job->dep_ids[i] = read_u32(&ptr);
+    if (!job) {
+        log_worker(worker->worker_id,
+                   "Memory allocation failed while receiving job.");
+        return -1;
+    }
 
-    for (int i = 0; i < MAX_DEPS; i++)
-        job->dep_groups[i] = read_u32(&ptr);
+    job->job_id      = msg.job_id;
+    job->attempt     = msg.attempt;
+    job->cores       = msg.cores;
+    job->ram_mb      = msg.ram_mb;
+    job->gpu         = msg.gpu;
+    job->time_sec    = msg.time_sec;
+    job->prio        = msg.prio;
+    job->preemptible = msg.preemptible;
+    job->is_file     = msg.is_file ? 1 : 0;
 
-    job->ndep_groups = read_u32(&ptr);
-
-    if (job->ndep_groups > MAX_DEPS)
-        goto invalid;
+    memcpy(job->path, msg.path, MAX_PATH_LEN);
+    memcpy(job->sha, msg.sha, SHA_FIELD_LEN);
 
     job->pid = -1;
     job->output_fd = -1;
-    job->status = JOB_RECEIVED;
+    job->output_offset = 0;
+    job->last_output_check_ms = 0;
 
     job->executable_path = strdup(job->path);
-
-    if (!job->executable_path)
-        goto allocation_error;
-
     job->argv = calloc(2, sizeof(char *));
 
-    if (!job->argv)
-        goto allocation_error;
+    if (!job->executable_path || !job->argv) {
+        log_worker(worker->worker_id,
+                   "Memory allocation failed while preparing job.");
+        free_job(job);
+        return -1;
+    }
 
     job->argv[0] = strdup(job->path);
-
-    if (!job->argv[0])
-        goto allocation_error;
-
     job->argc = 1;
+
+    if (!job->argv[0]) {
+        log_worker(worker->worker_id,
+                   "Memory allocation failed while preparing job.");
+        free_job(job);
+        return -1;
+    }
+
+    if (job->path[0] == '\0') {
+        /* Reported to the scheduler as FAILED by monitor_jobs(). */
+        job->status = WJOB_FAILED;
+        job->exit_code = -1;
+        snprintf(job->diagnosis, sizeof(job->diagnosis),
+                 "Invalid job assignment (empty path)");
+    }
+    else if (job->is_file) {
+        job->status = WJOB_WAITING_BINARY;
+    }
+    else {
+        job->status = WJOB_RECEIVED;
+    }
 
     add_job(worker, job);
 
-    log_line("[WORKER %d]",
-             "Job %u received and added to job list (RECEIVED).",
-             worker->worker_id, job->job_id);
+    log_worker(worker->worker_id,
+               "Job %u received (%s, cores=%u, ram=%uMB, gpu=%u, time=%us).",
+               job->job_id,
+               job->path,
+               job->cores,
+               job->ram_mb,
+               job->gpu,
+               job->time_sec);
 
-    return 1;
+    if (msg.has_checkpoint) {
+        /* TODO (Milestone 4): MSG_S_CHECKPOINT follows; restore it. */
+        log_worker(worker->worker_id,
+                   "Job %u has a checkpoint (not supported yet).",
+                   job->job_id);
+    }
 
-invalid:
-    log_line("[WORKER %d]",
-             "Invalid job fields received.",
-             worker->worker_id);
-
-    free(job);
-    return -1;
-
-allocation_error:
-    log_line("[WORKER %d]",
-             "Memory allocation failed while preparing job.",
-             worker->worker_id);
-
-    free(job->argv ? job->argv[0] : NULL);
-    free(job->argv);
-    free(job->executable_path);
-    free(job);
-
-    return -1;
+    return 0;
 }
 
-static int process_frames(WorkerState *worker)
+static int handle_binary(WorkerState *worker,
+                         const void *payload,
+                         uint32_t len)
 {
-    while (worker->rx_used >= HEADER_LEN)
+    if (len < sizeof(binary_hdr_t)) {
+        log_worker(worker->worker_id,
+                   "Binary message too short (%u bytes).", len);
+        return -1;
+    }
+
+    binary_hdr_t hdr;
+
+    memcpy(&hdr, payload, sizeof(hdr));
+    hdr.name[MAX_PATH_LEN - 1] = '\0';
+
+    if ((uint64_t)len != (uint64_t)sizeof(hdr) + hdr.size) {
+        log_worker(worker->worker_id,
+                   "Binary message size mismatch for Job %u.",
+                   hdr.job_id);
+        return -1;
+    }
+
+    Job *job = find_job(worker, hdr.job_id);
+
+    if (!job || job->status != WJOB_WAITING_BINARY) {
+        log_worker(worker->worker_id,
+                   "Unexpected binary for Job %u ignored.",
+                   hdr.job_id);
+        return 0;
+    }
+
+    unsigned char *copy = malloc(hdr.size > 0 ? hdr.size : 1);
+
+    if (!copy) {
+        log_worker(worker->worker_id,
+                   "Memory allocation failed for Job %u binary.",
+                   job->job_id);
+
+        job->status = WJOB_FAILED;
+        job->exit_code = -1;
+        snprintf(job->diagnosis, sizeof(job->diagnosis),
+                 "Worker ran out of memory receiving the binary");
+        return 0;
+    }
+
+    memcpy(copy, (const unsigned char *)payload + sizeof(hdr), hdr.size);
+
+    job->binary = copy;
+    job->binary_size = hdr.size;
+
+    make_exec_name(hdr.name, job->exec_name, sizeof(job->exec_name));
+
+    job->status = WJOB_RECEIVED;
+
+    log_worker(worker->worker_id,
+               "Job %u binary received (%s, %u bytes).",
+               job->job_id, job->exec_name, hdr.size);
+
+    return 0;
+}
+
+static int dispatch_message(WorkerState *worker,
+                            const msg_hdr_t *hdr,
+                            const void *payload)
+{
+    switch (hdr->type) {
+
+    case MSG_S_ASSIGN_JOB:
+        return handle_assign(worker, payload, hdr->len);
+
+    case MSG_S_BINARY:
+        return handle_binary(worker, payload, hdr->len);
+
+    case MSG_S_BINARY_CACHED:   /* Milestone 3 */
+    case MSG_S_CHECKPOINT:      /* Milestone 4 */
+    case MSG_S_KILL_JOB:        /* Milestone 2 */
+    case MSG_S_MIGRATE_JOB:     /* Milestone 4 */
+        log_worker(worker->worker_id,
+                   "Message type %u is not supported yet; ignored.",
+                   hdr->type);
+        return 0;
+
+    default:
+        log_worker(worker->worker_id,
+                   "Unknown message type %u ignored.", hdr->type);
+        return 0;
+    }
+}
+
+// --------------------------------------------------
+// Receive path
+// --------------------------------------------------
+
+static int process_messages(WorkerState *worker)
+{
+    while (worker->rx_used >= sizeof(msg_hdr_t))
     {
-        unsigned char *buffer = worker->rx_buffer;
+        msg_hdr_t hdr;
+        const void *payload = NULL;
 
-        if (buffer[0] != 'J' || buffer[1] != '|')
+        int consumed = parse_msg((const char *)worker->rx_buffer,
+                                 worker->rx_used,
+                                 &hdr,
+                                 &payload);
+
+        if (consumed < 0)
         {
-            log_line("[WORKER %d]",
-                     "Invalid message header received.",
-                     worker->worker_id);
+            log_worker(worker->worker_id,
+                       "Corrupt message received from scheduler.");
             return -1;
         }
 
-        char header[HEADER_LEN + 1];
+        if (consumed == 0)
+            return 1;   /* incomplete: wait for more bytes */
 
-        memcpy(header, buffer, HEADER_LEN);
-        header[HEADER_LEN] = '\0';
-
-        for (int i = 2; i < HEADER_LEN; i++)
-        {
-            if (header[i] < '0' || header[i] > '9')
-            {
-                log_line("[WORKER %d]",
-                         "Non-numeric job frame length.",
-                         worker->worker_id);
-                return -1;
-            }
-        }
-
-        char *endptr;
-        errno = 0;
-
-        unsigned long body_length =
-            strtoul(header + 2, &endptr, 10);
-
-        if (errno != 0 ||
-            *endptr != '\0' ||
-            body_length > MAX_BODY_LEN ||
-            body_length != JOB_BODY_LEN)
-        {
-            log_line("[WORKER %d]",
-                     "Invalid job body length.",
-                     worker->worker_id);
-            return -1;
-        }
-
-        size_t frame_length = HEADER_LEN + body_length;
-
-        if (worker->rx_used < frame_length)
-            return 1;
-
-        if (decode_job(worker, buffer + HEADER_LEN) < 0)
+        if (dispatch_message(worker, &hdr, payload) < 0)
             return -1;
 
-        worker->rx_used -= frame_length;
+        worker->rx_used -= (size_t)consumed;
 
-        memmove(worker->rx_buffer,
-                worker->rx_buffer + frame_length,
-                worker->rx_used);
+        if (worker->rx_used > 0)
+            memmove(worker->rx_buffer,
+                    worker->rx_buffer + consumed,
+                    worker->rx_used);
+    }
+
+    /* Give memory back after a large binary has been consumed. */
+    if (worker->rx_used == 0 && worker->rx_cap > RX_SHRINK_THRESHOLD)
+    {
+        free(worker->rx_buffer);
+        worker->rx_buffer = NULL;
+        worker->rx_cap = 0;
     }
 
     return 1;
+}
+
+/* Makes sure there is free space to recv() into (and room for the
+ * whole message once its header has been seen). */
+static int ensure_rx_space(WorkerState *worker)
+{
+    size_t want = worker->rx_used + RX_MIN_FREE;
+
+    if (worker->rx_used >= sizeof(msg_hdr_t))
+    {
+        msg_hdr_t hdr;
+
+        memcpy(&hdr, worker->rx_buffer, sizeof(hdr));
+
+        size_t total = sizeof(hdr) + (size_t)hdr.len;
+
+        if (total > want)
+            want = total;
+    }
+
+    if (want > RX_LIMIT)
+        want = RX_LIMIT;
+
+    if (worker->rx_cap < want)
+    {
+        size_t new_cap = worker->rx_cap ? worker->rx_cap
+                                        : RX_INITIAL_CAPACITY;
+
+        while (new_cap < want)
+            new_cap *= 2;
+
+        if (new_cap > RX_LIMIT)
+            new_cap = RX_LIMIT;
+
+        unsigned char *bigger = realloc(worker->rx_buffer, new_cap);
+
+        if (!bigger)
+        {
+            log_worker(worker->worker_id,
+                       "Memory allocation failed for receive buffer.");
+            return -1;
+        }
+
+        worker->rx_buffer = bigger;
+        worker->rx_cap = new_cap;
+    }
+
+    if (worker->rx_cap == worker->rx_used)
+    {
+        log_worker(worker->worker_id,
+                   "Receive buffer full. Cannot accept more data.");
+        return -1;
+    }
+
+    return 0;
 }
 
 int create_job_listener(WorkerState *worker)
 {
     while (1)
     {
-        if (process_frames(worker) < 0)
+        if (process_messages(worker) < 0)
             return -1;
 
-        size_t available =
-            MAX_FRAME_LEN - worker->rx_used;
-
-        if (available == 0)
-        {
-            log_line("[WORKER %d]",
-                     "Receive buffer full. Cannot accept more data.",
-                     worker->worker_id);
+        if (ensure_rx_space(worker) < 0)
             return -1;
-        }
 
         ssize_t n = recv(worker->scheduler_fd,
                          worker->rx_buffer + worker->rx_used,
-                         available,
+                         worker->rx_cap - worker->rx_used,
                          MSG_DONTWAIT);
 
         if (n > 0)
@@ -224,9 +426,8 @@ int create_job_listener(WorkerState *worker)
 
         if (n == 0)
         {
-            log_line("[WORKER %d]",
-                     "Scheduler closed the connection.",
-                     worker->worker_id);
+            log_worker(worker->worker_id,
+                       "Scheduler closed the connection.");
             return 0;
         }
 
@@ -236,9 +437,8 @@ int create_job_listener(WorkerState *worker)
         if (errno == EAGAIN || errno == EWOULDBLOCK)
             return 1;
 
-        log_line("[WORKER %d]",
-                 "Socket receive failed: %s.",
-                 worker->worker_id, strerror(errno));
+        log_worker(worker->worker_id,
+                   "Socket receive failed: %s.", strerror(errno));
 
         return -1;
     }
