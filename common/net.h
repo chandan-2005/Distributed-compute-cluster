@@ -18,7 +18,7 @@ int broadcast_discovery(
 int connect_to_scheduler(int schedulerPort, char *schedulerIp);
 
 int set_nonblocking(int fd);
-
+int tcp_listen(uint16_t port);
 char *read_file(const char *path, size_t *size_out);
 
 #endif
