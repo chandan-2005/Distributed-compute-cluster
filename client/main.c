@@ -4,6 +4,7 @@
 
 #include "args.h"
 #include "connect.h"
+#include "login.h"
 
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN);
@@ -15,6 +16,11 @@ int main(int argc, char *argv[]) {
     int fd = connect_scheduler(&config);
     if (fd < 0)
         return 1;
+
+    if (client_login(fd, &config) < 0) {
+        close(fd);
+        return 1;
+    }
 
     close(fd);
     return 0;
