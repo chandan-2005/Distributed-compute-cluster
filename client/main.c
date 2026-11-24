@@ -5,6 +5,7 @@
 #include "args.h"
 #include "connect.h"
 #include "login.h"
+#include "session.h"
 
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN);
@@ -22,6 +23,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    close(fd);
+    Session session;
+    session_init(&session, fd);
+    session_close(&session);
     return 0;
 }
