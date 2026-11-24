@@ -5,10 +5,14 @@
 #include "args.h"
 #include "connect.h"
 #include "login.h"
+#include "loop.h"
 #include "session.h"
 
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN);
+
+    // stdio must not read ahead of poll(), or piped lines would be missed
+    setvbuf(stdin, NULL, _IONBF, 0);
 
     ClientConfig config;
     if (parse_arguments(argc, argv, &config) < 0)
@@ -25,6 +29,7 @@ int main(int argc, char *argv[]) {
 
     Session session;
     session_init(&session, fd);
+    int status = loop_run(&session, &config);
     session_close(&session);
-    return 0;
+    return status;
 }
