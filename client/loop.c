@@ -30,6 +30,7 @@ static const struct {
     { "nodes", cmd_nodes },
     { "submit", cmd_submit },
     { "status", cmd_status },
+    { "logs", cmd_logs },
 };
 
 static void on_sigint(int sig) {
@@ -95,8 +96,16 @@ static void handle_message(const msg_hdr_t *hdr, const void *payload) {
         show_status_reply(payload, hdr->len);
         finish_reply();
         break;
+    case MSG_LOG_DATA:
+        show_log_data(payload, hdr->len);
+        break;
+    case MSG_LOG_END:
+        if (show_log_end(payload, hdr->len))
+            finish_reply();
+        break;
     case MSG_ERROR:
     case MSG_SIMPLE_REPLY:
+        logs_abort();
         show_simple_reply(payload, hdr->len);
         finish_reply();
         break;
@@ -111,6 +120,7 @@ static void print_help(void) {
     printf("  nodes   list every worker and its free resources\n");
     printf("  submit  submit <binary> -cores <n> -ram <MB> -time <sec> -prio <1-3> [-gpu <n>]\n");
     printf("  status  show a job's state and worker: status <job_id>\n");
+    printf("  logs    print what a job has written so far: logs <job_id>\n");
     printf("  exit    leave the client (also quit, or Ctrl+D)\n");
 }
 
@@ -181,6 +191,7 @@ int loop_run(Session *session, ClientConfig *config) {
                 // Ctrl+C also gives up on a reply that is taking too long
                 got_sigint = 0;
                 awaiting = 0;
+                logs_abort();
                 printf("\n");
                 print_prompt();
             }

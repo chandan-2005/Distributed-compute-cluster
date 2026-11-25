@@ -1,0 +1,84 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+
+#include "commands.h"
+#include "common.h"
+#include "protocol.h"
+
+// the job whose output is being printed, 0 when no logs request is open
+static uint32_t logs_job = 0;
+// whether anything was printed, and whether it ended with a newline
+static int printed_any = 0;
+static int at_line_start = 1;
+
+int cmd_logs(Session *session, char *args) {
+    char *id_text = args ? strtok(args, " \t") : NULL;
+    char *extra = id_text ? strtok(NULL, " \t") : NULL;
+
+    char *end = NULL;
+    unsigned long id = 0;
+    if (id_text != NULL) {
+        errno = 0;
+        id = strtoul(id_text, &end, 10);
+    }
+
+    if (id_text == NULL || extra != NULL || *end != '\0' || errno != 0 ||
+        id_text[0] == '-' || id == 0 || id > UINT32_MAX) {
+        printf("Usage: logs <job_id>\n");
+        return 0;
+    }
+
+    logs_req_t req;
+    memset(&req, 0, sizeof req);
+    req.job_id = (uint32_t)id;
+    req.follow = 0;
+
+    if (session_send(session, MSG_LOGS, &req, sizeof req) < 0) {
+        printf("[Client] Could not send the request to the scheduler.\n");
+        return 0;
+    }
+
+    logs_job = req.job_id;
+    printed_any = 0;
+    at_line_start = 1;
+    return 1;
+}
+
+void show_log_data(const void *payload, uint32_t len) {
+    output_chunk_t chunk;
+    if (len < sizeof chunk)
+        return;
+    memcpy(&chunk, payload, sizeof chunk);
+
+    // data for a request that was abandoned (Ctrl+C) is dropped
+    if (logs_job == 0 || chunk.job_id != logs_job)
+        return;
+    if ((uint64_t)len != sizeof chunk + (uint64_t)chunk.len || chunk.len == 0)
+        return;
+
+    const char *text = (const char *)payload + sizeof chunk;
+    fwrite(text, 1, chunk.len, stdout);
+    fflush(stdout);
+    printed_any = 1;
+    at_line_start = text[chunk.len - 1] == '\n';
+}
+
+int show_log_end(const void *payload, uint32_t len) {
+    (void)payload;
+    (void)len;
+    if (logs_job == 0)
+        return 0;
+
+    if (!printed_any)
+        printf("[Client] Job %u has no output yet.\n", logs_job);
+    else if (!at_line_start)
+        printf("\n");
+    logs_job = 0;
+    return 1;
+}
+
+void logs_abort(void) {
+    logs_job = 0;
+}

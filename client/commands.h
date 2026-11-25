@@ -11,11 +11,20 @@
 int cmd_nodes(Session *session, char *args);
 int cmd_submit(Session *session, char *args);
 int cmd_status(Session *session, char *args);
+int cmd_logs(Session *session, char *args);
 
 // Reply printers, called with the payload of the matching message.
 void show_nodes_reply(const void *payload, uint32_t len);
 void show_submit_reply(const void *payload, uint32_t len);
 void show_status_reply(const void *payload, uint32_t len);
+
+// MSG_LOG_DATA carries a piece of job output, MSG_LOG_END closes the request.
+// show_log_end returns 1 if it closed an open request, 0 for a stale message.
+void show_log_data(const void *payload, uint32_t len);
+int show_log_end(const void *payload, uint32_t len);
+
+// Forgets the open logs request, so late data for it is ignored.
+void logs_abort(void);
 
 // MSG_ERROR and MSG_SIMPLE_REPLY both carry one line of text.
 void show_simple_reply(const void *payload, uint32_t len);
