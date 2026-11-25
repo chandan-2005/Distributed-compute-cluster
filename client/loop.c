@@ -8,12 +8,27 @@
 #include <poll.h>
 
 #include "loop.h"
+#include "commands.h"
 #include "protocol.h"
 
 #define PROMPT "client> "
 #define LINE_MAX_LEN 1024
 
 static volatile sig_atomic_t got_sigint = 0;
+
+// set while a command has been sent and its reply has not arrived yet
+static int awaiting = 0;
+// set once stdin reached EOF; the client leaves after the last reply
+static int stdin_closed = 0;
+
+typedef int (*command_fn)(Session *session, char *args);
+
+static const struct {
+    const char *name;
+    command_fn run;
+} commands[] = {
+    { "nodes", cmd_nodes },
+};
 
 static void on_sigint(int sig) {
     (void)sig;
@@ -40,7 +55,15 @@ static void print_async(const char *text) {
     if (isatty(STDOUT_FILENO))
         printf("\r\033[K");
     printf("%s\n", text);
-    print_prompt();
+    if (!awaiting)
+        print_prompt();
+}
+
+// Called after a reply has been printed: hands the prompt back.
+static void finish_reply(void) {
+    awaiting = 0;
+    if (!stdin_closed)
+        print_prompt();
 }
 
 static void handle_event(const void *payload, uint32_t len) {
@@ -58,6 +81,15 @@ static void handle_message(const msg_hdr_t *hdr, const void *payload) {
     case MSG_EVENT:
         handle_event(payload, hdr->len);
         break;
+    case MSG_NODES_REPLY:
+        show_nodes_reply(payload, hdr->len);
+        finish_reply();
+        break;
+    case MSG_ERROR:
+    case MSG_SIMPLE_REPLY:
+        show_simple_reply(payload, hdr->len);
+        finish_reply();
+        break;
     default:
         break;
     }
@@ -66,11 +98,12 @@ static void handle_message(const msg_hdr_t *hdr, const void *payload) {
 static void print_help(void) {
     printf("Commands:\n");
     printf("  help    show this list\n");
+    printf("  nodes   list every worker and its free resources\n");
     printf("  exit    leave the client (also quit, or Ctrl+D)\n");
 }
 
 // Returns 1 if the client should exit.
-static int handle_line(char *line) {
+static int handle_line(Session *session, char *line) {
     while (isspace((unsigned char)*line))
         line++;
     size_t n = strlen(line);
@@ -83,10 +116,21 @@ static int handle_line(char *line) {
     char *word = strtok(line, " \t");
     if (strcmp(word, "exit") == 0 || strcmp(word, "quit") == 0)
         return 1;
-    if (strcmp(word, "help") == 0)
+    if (strcmp(word, "help") == 0) {
         print_help();
-    else
-        printf("Unknown command '%s'. Type 'help' for the list.\n", word);
+        return 0;
+    }
+
+    char *args = strtok(NULL, "");
+    for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
+        if (strcmp(word, commands[i].name) == 0) {
+            if (commands[i].run(session, args))
+                awaiting = 1;
+            return 0;
+        }
+    }
+
+    printf("Unknown command '%s'. Type 'help' for the list.\n", word);
     return 0;
 }
 
@@ -110,8 +154,10 @@ int loop_run(Session *session, ClientConfig *config) {
     print_prompt();
 
     for (;;) {
+        // stdin is left alone while a reply is pending, so output stays in order
+        int stdin_fd = (awaiting || stdin_closed) ? -1 : STDIN_FILENO;
         struct pollfd pfds[2] = {
-            { STDIN_FILENO, POLLIN, 0 },
+            { stdin_fd, POLLIN, 0 },
             { session->fd, POLLIN, 0 },
         };
 
@@ -120,7 +166,9 @@ int loop_run(Session *session, ClientConfig *config) {
             if (errno != EINTR)
                 return 1;
             if (got_sigint) {
+                // Ctrl+C also gives up on a reply that is taking too long
                 got_sigint = 0;
+                awaiting = 0;
                 printf("\n");
                 print_prompt();
             }
@@ -137,12 +185,22 @@ int loop_run(Session *session, ClientConfig *config) {
         if (pfds[0].revents & (POLLIN | POLLHUP)) {
             char line[LINE_MAX_LEN];
             if (fgets(line, sizeof line, stdin) == NULL) {
-                printf("\n");
-                return 0;
+                stdin_closed = 1;
+                if (!awaiting) {
+                    printf("\n");
+                    return 0;
+                }
+            } else {
+                if (handle_line(session, line))
+                    return 0;
+                if (!awaiting)
+                    print_prompt();
             }
-            if (handle_line(line))
-                return 0;
-            print_prompt();
+        }
+
+        if (stdin_closed && !awaiting) {
+            printf("\n");
+            return 0;
         }
     }
 }
