@@ -29,6 +29,7 @@ static const struct {
 } commands[] = {
     { "nodes", cmd_nodes },
     { "submit", cmd_submit },
+    { "status", cmd_status },
 };
 
 static void on_sigint(int sig) {
@@ -90,6 +91,10 @@ static void handle_message(const msg_hdr_t *hdr, const void *payload) {
         show_submit_reply(payload, hdr->len);
         finish_reply();
         break;
+    case MSG_STATUS_REPLY:
+        show_status_reply(payload, hdr->len);
+        finish_reply();
+        break;
     case MSG_ERROR:
     case MSG_SIMPLE_REPLY:
         show_simple_reply(payload, hdr->len);
@@ -105,6 +110,7 @@ static void print_help(void) {
     printf("  help    show this list\n");
     printf("  nodes   list every worker and its free resources\n");
     printf("  submit  submit <binary> -cores <n> -ram <MB> -time <sec> -prio <1-3> [-gpu <n>]\n");
+    printf("  status  show a job's state and worker: status <job_id>\n");
     printf("  exit    leave the client (also quit, or Ctrl+D)\n");
 }
 
