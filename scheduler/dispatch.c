@@ -55,6 +55,8 @@ void dispatch_msg(int idx, const msg_hdr_t *h, const void *p) {
     case MSG_SUBMIT: handle_submit(idx, h, p); break;
     case MSG_W_JOB_DONE:  sched_job_done(idx, h, p); break;
     case MSG_W_HEARTBEAT: sched_heartbeat(idx, h, p); break;
+    case MSG_CANCEL:  sched_cancel(idx, h, p); break;
+    case MSG_W_DRAIN: sched_drain(idx); break;
     case MSG_NODES:
     case MSG_W_OUTPUT: logs_on_output(idx, h, p); break;
     case MSG_LOGS:     logs_on_request(idx, h, p); break;
@@ -71,14 +73,9 @@ void dispatch_msg(int idx, const msg_hdr_t *h, const void *p) {
 
 void on_conn_closed(int idx) {
     conn_t *c = &conns[idx];
-    if (c->type == CONN_WORKER) {
-        for (int i = 0; i < nworkers; i++)
-            if (workers[i].id == c->worker_id && workers[i].state != WORKER_DEAD) {
-                workers[i].state = WORKER_DEAD;
-                log_line("SCHEDULER", "Worker %u -> DEAD (connection lost)", workers[i].id);
-                /* TODO M2: RUNNING -> LOST -> QUEUED for its jobs */
-            }
-    }
+    if (c->type == CONN_WORKER)
+        sched_worker_lost(c->worker_id);
+
     for (uint32_t i = 0; i + 1 < next_job_id; i++)
         if (jobs[i].conn_idx == idx) jobs[i].conn_idx = -1;
 }

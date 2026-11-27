@@ -29,6 +29,7 @@ typedef struct {
     int      conn_idx;              /* owning client's conn slot, -1 if gone */
     char     owner[MAX_USERNAME_LEN];
     char     path[MAX_PATH_LEN];
+    char cancel_by[MAX_USERNAME_LEN];   /* set while a cancel kill is in flight */
     long long queued_ms;            /* when it last became QUEUED */
     uint32_t cores, ram_mb, gpu, time_sec, prio;
     uint32_t preemptible, group_id;
