@@ -23,6 +23,10 @@ void show_status_reply(const void *payload, uint32_t len);
 void show_log_data(const void *payload, uint32_t len);
 int show_log_end(const void *payload, uint32_t len);
 
+// If output stopped in the middle of a line, ends that line so something
+// else can be printed. Returns 1 if it printed a newline.
+int logs_end_partial_line(void);
+
 // Forgets the open logs request, so late data for it is ignored.
 void logs_abort(void);
 
