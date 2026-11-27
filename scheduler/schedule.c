@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include "common.h"
 #include "net.h"
@@ -6,6 +7,9 @@
 #include "jobs.h"
 #include "schedule.h"
 #include "logs.h"
+#define SUSPECT_MS 2500    /* ~1 missed heartbeat (2 s) plus jitter margin */
+#define DEAD_MS    6000    /* ~3 missed heartbeats */
+
 int sched_use_priority = 0;
 
 static job_t   *order[MAX_JOBS];
@@ -137,26 +141,168 @@ void sched_job_done(int idx, const msg_hdr_t *h, const void *p) {
     j->peak_ram_mb = d.peak_ram_mb;
     safe_strcpy(j->reason, sizeof j->reason, d.diagnosis);
 
-    if (d.final_state == JOB_COMPLETED) {
+    if (j->cancel_by[0]) {
+        job_set_state(j, JOB_CANCELLED, NULL);
+        job_event(j, "Job %u RUNNING -> CANCELLED (requested by %s).", j->id, j->cancel_by);
+    } else if (d.final_state == JOB_COMPLETED) {
         job_set_state(j, JOB_COMPLETED, NULL);
         job_event(j, "Job %u COMPLETED successfully.", j->id);
     } else {
-        job_state_t s = d.final_state == JOB_CANCELLED ? JOB_CANCELLED : JOB_FAILED;
-        job_set_state(j, s, d.diagnosis);
-        job_event(j, "Job %u %s. Reason: %s", j->id, job_state_str(s), d.diagnosis);
+        job_set_state(j, JOB_FAILED, d.diagnosis);
+        job_event(j, "Job %u FAILED. Reason: %s", j->id, d.diagnosis);
     }
-    logs_job_finished(j);
+    logs_job_finished(j);    
     schedule_pass();
+}
+
+/* one warning per owner connection, not one per job */
+static void warn_owners(const worker_t *w, const char *what) {
+    char seen[MAX_CONNS] = {0};
+    for (uint32_t i = 0; i + 1 < next_job_id; i++) {
+        job_t *j = &jobs[i];
+        if (j->state != JOB_RUNNING || j->worker_id != w->id || j->conn_idx < 0) continue;
+        if (seen[j->conn_idx]++) continue;
+        job_event(j, "WARNING: Worker %u %s.", w->id, what);
+    }
+}
+
+void sched_worker_dead(worker_t *w, const char *why, int close_conn) {
+    if (w->state == WORKER_DEAD) return;
+    w->state = WORKER_DEAD;
+    log_line("SCHEDULER", "Worker %u -> DEAD (%s)", w->id, why);
+    warn_owners(w, "DEAD");
+
+    long long now = now_ms();
+    for (uint32_t i = 0; i + 1 < next_job_id; i++) {
+        job_t *j = &jobs[i];
+        if (j->state != JOB_RUNNING || j->worker_id != w->id) continue;
+        j->worker_id = 0;
+        if (j->cancel_by[0]) {                       /* it was being cancelled anyway */
+            job_set_state(j, JOB_CANCELLED, "worker died");
+            job_event(j, "Job %u RUNNING -> CANCELLED (requested by %s).", j->id, j->cancel_by);
+            logs_job_finished(j);
+            continue;
+        }
+        job_set_state(j, JOB_LOST, NULL);
+        if (j->attempt >= MAX_JOB_ATTEMPTS) {
+            safe_strcpy(j->reason, sizeof j->reason, "Retry limit reached after worker failures");
+            job_set_state(j, JOB_FAILED_PERMANENT, "retry limit reached");
+            job_event(j, "Job %u FAILED_PERMANENT after %u attempts.", j->id, j->attempt);
+            logs_job_finished(j);
+        } else {
+            job_set_state(j, JOB_QUEUED, NULL);      /* requeues never hit the 1024 limit */
+            j->queued_ms = now;
+            job_event(j, "Job %u (attempt %u) moved back to QUEUED.", j->id, j->attempt);
+        }
+    }
+    w->cores_free = w->cores_total; w->ram_free = w->ram_total;
+    w->gpu_free = w->gpu_total;     w->running_jobs = 0;
+
+    if (close_conn) conn_close(w->conn_idx, "worker dead");
+    schedule_pass();
+}
+
+void sched_worker_lost(uint32_t id) {
+    worker_t *w = worker_find(id);
+    if (!w || w->state == WORKER_DEAD) return;
+    if (w->state == WORKER_DRAINING && w->running_jobs == 0) {   /* clean exit, not a failure */
+        w->state = WORKER_DEAD;
+        log_line("SCHEDULER", "Worker %u DRAINING -> DEAD (drain complete, disconnected)", id);
+        return;
+    }
+    sched_worker_dead(w, "connection lost", 0);   /* socket is already closing */
+}
+
+void sched_check_workers(void) {
+    long long now = now_ms();
+    for (int i = 0; i < nworkers; i++) {
+        worker_t *w = &workers[i];
+        if (w->state == WORKER_DEAD) continue;
+        long long silent = now - w->last_hb_ms;
+        if (silent >= DEAD_MS) {
+            sched_worker_dead(w, "3 missed heartbeats", 1);
+        } else if (silent >= SUSPECT_MS && w->state == WORKER_ALIVE) {
+            w->state = WORKER_SUSPECTED;
+            log_line("SCHEDULER", "Worker %u -> SUSPECTED (missed heartbeat)", w->id);
+            warn_owners(w, "SUSPECTED (missed heartbeat)");
+        }
+    }
 }
 
 void sched_heartbeat(int idx, const msg_hdr_t *h, const void *p) {
     conn_t *c = &conns[idx];
     if (c->type != CONN_WORKER || h->len < sizeof(heartbeat_t)) return;
     worker_t *w = worker_find(c->worker_id);
-    if (!w) return;
+    if (!w || w->state == WORKER_DEAD) return;
     heartbeat_t hb; memcpy(&hb, p, sizeof hb);
+    if (hb.n_jobs > MAX_TELEMETRY ||
+        h->len != sizeof hb + hb.n_jobs * sizeof(job_telemetry_t)) {
+        conn_close(idx, "bad heartbeat size");
+        return;
+    }
     w->cpu_load = hb.cpu_load_pct > 100 ? 100 : hb.cpu_load_pct;
     w->last_hb_ms = now_ms();
     w->missed = 0;
-    /* TODO M2: SUSPECTED -> ALIVE, per-job telemetry, timeouts */
+    if (w->state == WORKER_SUSPECTED) {
+        w->state = WORKER_ALIVE;
+        log_line("SCHEDULER", "Worker %u SUSPECTED -> ALIVE (heartbeat received)", w->id);
+    }
+    const char *t = (const char *)p + sizeof hb;
+    for (uint32_t k = 0; k < hb.n_jobs; k++) {
+        job_telemetry_t jt; memcpy(&jt, t + k * sizeof jt, sizeof jt);
+        job_t *j = job_find(jt.job_id);
+        if (!j || j->state != JOB_RUNNING || j->worker_id != w->id) continue;
+        j->cur_ram_mb = jt.ram_mb; j->page_faults = jt.page_faults;
+        j->cpu_time_ms = jt.cpu_time_ms;
+        if (jt.ram_mb > j->peak_ram_mb) j->peak_ram_mb = jt.ram_mb;
+    }
+    schedule_pass();
+}
+
+void sched_drain(int idx) {
+    conn_t *c = &conns[idx];
+    if (c->type != CONN_WORKER) return;
+    worker_t *w = worker_find(c->worker_id);
+    if (!w || w->state == WORKER_DEAD || w->state == WORKER_DRAINING) return;
+    log_line("SCHEDULER", "Worker %u %s -> DRAINING (requested by worker)",
+             w->id, worker_state_str(w->state));
+    w->state = WORKER_DRAINING;
+}
+
+void sched_cancel(int idx, const msg_hdr_t *h, const void *p) {
+    conn_t *c = &conns[idx];
+    if (c->type != CONN_CLIENT || h->len != sizeof(id_req_t)) {
+        conn_close(idx, "bad cancel"); return;
+    }
+    id_req_t q; memcpy(&q, p, sizeof q);
+    simple_reply_t r; memset(&r, 0, sizeof r);
+    job_t *j = job_find(q.id);
+
+    if (!j) {
+        snprintf(r.msg, sizeof r.msg, "No such job: %u", q.id);
+    } else if (j->state == JOB_QUEUED || j->state == JOB_WAITING) {
+        const char *old = job_state_str(j->state);
+        job_set_state(j, JOB_CANCELLED, NULL);
+        log_line("SCHEDULER", "Job %u cancelled by %s", j->id, c->username);
+        job_event(j, "Job %u %s -> CANCELLED (requested by %s).", j->id, old, c->username);
+        logs_job_finished(j);
+        r.ok = 1; snprintf(r.msg, sizeof r.msg, "Job %u cancelled", j->id);
+    } else if (j->state == JOB_RUNNING) {
+        worker_t *w = worker_find(j->worker_id);
+        if (j->cancel_by[0]) {
+            snprintf(r.msg, sizeof r.msg, "Job %u is already being cancelled", j->id);
+        } else if (!w || w->state == WORKER_DEAD) {
+            snprintf(r.msg, sizeof r.msg, "Job %u's worker is unavailable", j->id);
+        } else {
+            safe_strcpy(j->cancel_by, sizeof j->cancel_by, c->username);
+            kill_job_t k = { j->id, KILL_CANCEL };
+            conn_queue(w->conn_idx, MSG_S_KILL_JOB, &k, sizeof k, NULL, 0);
+            log_line("SCHEDULER", "Job %u RUNNING -> CANCELLED (kill sent, requested by %s)",
+                     j->id, c->username);
+            r.ok = 1; snprintf(r.msg, sizeof r.msg, "Cancel sent for Job %u", j->id);
+        }
+    } else {
+        snprintf(r.msg, sizeof r.msg, "Job %u already %s", j->id, job_state_str(j->state));
+    }
+    conn_queue(idx, MSG_SIMPLE_REPLY, &r, sizeof r, NULL, 0);
 }
