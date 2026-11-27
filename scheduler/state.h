@@ -24,6 +24,8 @@ typedef struct {
 
 typedef struct {
     uint32_t id;
+    char    *out;          /* last 64 KB of output, malloc'd lazily */
+    uint32_t out_len;
     int      conn_idx;              /* owning client's conn slot, -1 if gone */
     char     owner[MAX_USERNAME_LEN];
     char     path[MAX_PATH_LEN];

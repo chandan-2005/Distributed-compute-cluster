@@ -3,6 +3,8 @@
 #include "conn.h"
 #include "jobs.h"
 #include "schedule.h"
+#include "logs.h"
+
 static uint32_t next_wid = 1001;
 static void handle_submit(int idx, const msg_hdr_t *h, const void *p);
 static void handle_nodes(int idx);
@@ -54,6 +56,8 @@ void dispatch_msg(int idx, const msg_hdr_t *h, const void *p) {
     case MSG_W_JOB_DONE:  sched_job_done(idx, h, p); break;
     case MSG_W_HEARTBEAT: sched_heartbeat(idx, h, p); break;
     case MSG_NODES:
+    case MSG_W_OUTPUT: logs_on_output(idx, h, p); break;
+    case MSG_LOGS:     logs_on_request(idx, h, p); break;
     case MSG_STATUS:
         if (c->type != CONN_CLIENT) { conn_close(idx, "command before login"); return; }
         if (h->type == MSG_NODES) handle_nodes(idx);

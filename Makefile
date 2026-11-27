@@ -1,7 +1,8 @@
 CC      ?= cc
-CFLAGS  := -std=gnu11 -Wall -Wextra -g -pthread -Icommon -MMD -MP
+CFLAGS  := -std=gnu11 -Wall -Wextra -g -pthread -Icommon -Ischeduler -Iworker -Iclient -MMD -MP
 LDFLAGS := -pthread
 BUILD   := build
+BIN     := bin
 
 COMMON_SRC    := $(wildcard common/*.c)
 SCHEDULER_SRC := $(wildcard scheduler/*.c)
@@ -12,22 +13,22 @@ obj = $(patsubst %.c,$(BUILD)/%.o,$(1))
 COMMON_OBJ := $(call obj,$(COMMON_SRC))
 
 .PHONY: all clean scheduler worker client
-
 all: scheduler worker client
 
-scheduler: scheduler/scheduler
+scheduler: $(BIN)/scheduler
+worker:    $(BIN)/worker
+client:    $(BIN)/client
 
-worker: worker/worker
-
-client: client/client
-
-scheduler/scheduler: $(call obj,$(SCHEDULER_SRC)) $(COMMON_OBJ)
+$(BIN)/scheduler: $(call obj,$(SCHEDULER_SRC)) $(COMMON_OBJ)
+	@mkdir -p $(BIN)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
-worker/worker: $(call obj,$(WORKER_SRC)) $(COMMON_OBJ)
+$(BIN)/worker: $(call obj,$(WORKER_SRC)) $(COMMON_OBJ)
+	@mkdir -p $(BIN)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
-client/client: $(call obj,$(CLIENT_SRC)) $(COMMON_OBJ)
+$(BIN)/client: $(call obj,$(CLIENT_SRC)) $(COMMON_OBJ)
+	@mkdir -p $(BIN)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
 $(BUILD)/%.o: %.c
@@ -35,7 +36,6 @@ $(BUILD)/%.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -rf $(BUILD)
-	rm -f scheduler/scheduler worker/worker client/client
+	rm -rf $(BUILD) $(BIN)
 
 -include $(shell find $(BUILD) -name '*.d' 2>/dev/null)

@@ -10,7 +10,6 @@
 conn_t   conns[MAX_CONNS];
 worker_t workers[MAX_WORKERS];
 int      nworkers = 0;
-static uint32_t next_worker_id = 1001;
 
 /* implemented in dispatch.c */
 void dispatch_msg(int idx, const msg_hdr_t *hdr, const void *payload);

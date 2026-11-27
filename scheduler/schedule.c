@@ -5,7 +5,7 @@
 #include "conn.h"
 #include "jobs.h"
 #include "schedule.h"
-
+#include "logs.h"
 int sched_use_priority = 0;
 
 static job_t   *order[MAX_JOBS];
@@ -145,6 +145,7 @@ void sched_job_done(int idx, const msg_hdr_t *h, const void *p) {
         job_set_state(j, s, d.diagnosis);
         job_event(j, "Job %u %s. Reason: %s", j->id, job_state_str(s), d.diagnosis);
     }
+    logs_job_finished(j);
     schedule_pass();
 }
 
