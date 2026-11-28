@@ -7,6 +7,8 @@
 #include "jobs.h"
 #include "schedule.h"
 #include "logs.h"
+#include "deps.h"
+
 #define SUSPECT_MS 2500    /* ~1 missed heartbeat (2 s) plus jitter margin */
 #define DEAD_MS    6000    /* ~3 missed heartbeats */
 
@@ -15,24 +17,28 @@ int sched_use_priority = 0;
 static job_t   *order[MAX_JOBS];
 static long long pass_now;
 
-static worker_t *worker_find(uint32_t id) {
+static worker_t *worker_find(uint32_t id) 
+{
     for (int i = 0; i < nworkers; i++)
         if (workers[i].id == id) return &workers[i];
     return NULL;
 }
 
-static uint32_t eff_prio(const job_t *j) {
+static uint32_t eff_prio(const job_t *j) 
+{
     long long waited = (pass_now - j->queued_ms) / 10000;   /* every 10 s = 1 level */
     long long p = (long long)j->prio - waited;
     return p < 1 ? 1 : (uint32_t)p;
 }
 
-static int cmp_fifo(const void *a, const void *b) {
+static int cmp_fifo(const void *a, const void *b) 
+{
     const job_t *x = *(job_t *const *)a, *y = *(job_t *const *)b;
     return (x->id > y->id) - (x->id < y->id);
 }
 
-static int cmp_prio(const void *a, const void *b) {
+static int cmp_prio(const void *a, const void *b)
+ {
     const job_t *x = *(job_t *const *)a, *y = *(job_t *const *)b;
     uint32_t px = eff_prio(x), py = eff_prio(y);
     if (px != py) return px < py ? -1 : 1;
@@ -51,7 +57,8 @@ static int better(const worker_t *a, const worker_t *b) {
     return a->running_jobs < b->running_jobs;
 }
 
-static void send_assignment(job_t *j, worker_t *w) {
+static void send_assignment(job_t *j, worker_t *w)
+ {
     assign_job_t a;
     memset(&a, 0, sizeof a);
     a.job_id = j->id; a.cores = j->cores; a.ram_mb = j->ram_mb; a.gpu = j->gpu;
@@ -79,7 +86,8 @@ static void send_assignment(job_t *j, worker_t *w) {
     }
 }
 
-static void start_job(job_t *j, worker_t *w) {
+static void start_job(job_t *j, worker_t *w) 
+{
     w->cores_free -= j->cores; w->ram_free -= j->ram_mb; w->gpu_free -= j->gpu;
     w->running_jobs++;
     j->worker_id = w->id;
@@ -89,7 +97,8 @@ static void start_job(job_t *j, worker_t *w) {
     job_event(j, "Job %u RUNNING on Worker %u.", j->id, w->id);
 }
 
-void schedule_pass(void) {
+void schedule_pass(void) 
+{
     pass_now = now_ms();
     size_t n = 0;
     for (uint32_t i = 0; i + 1 < next_job_id; i++)          /* 1. QUEUED jobs only */
@@ -151,7 +160,8 @@ void sched_job_done(int idx, const msg_hdr_t *h, const void *p) {
         job_set_state(j, JOB_FAILED, d.diagnosis);
         job_event(j, "Job %u FAILED. Reason: %s", j->id, d.diagnosis);
     }
-    logs_job_finished(j);    
+    logs_job_finished(j);   
+    deps_on_job_final(j);
     schedule_pass();
 }
 
@@ -173,7 +183,8 @@ void sched_worker_dead(worker_t *w, const char *why, int close_conn) {
     warn_owners(w, "DEAD");
 
     long long now = now_ms();
-    for (uint32_t i = 0; i + 1 < next_job_id; i++) {
+    for (uint32_t i = 0; i + 1 < next_job_id; i++)
+     {
         job_t *j = &jobs[i];
         if (j->state != JOB_RUNNING || j->worker_id != w->id) continue;
         j->worker_id = 0;
@@ -184,7 +195,8 @@ void sched_worker_dead(worker_t *w, const char *why, int close_conn) {
             continue;
         }
         job_set_state(j, JOB_LOST, NULL);
-        if (j->attempt >= MAX_JOB_ATTEMPTS) {
+        if (j->attempt >= MAX_JOB_ATTEMPTS)
+        {
             safe_strcpy(j->reason, sizeof j->reason, "Retry limit reached after worker failures");
             job_set_state(j, JOB_FAILED_PERMANENT, "retry limit reached");
             job_event(j, "Job %u FAILED_PERMANENT after %u attempts.", j->id, j->attempt);
@@ -195,14 +207,18 @@ void sched_worker_dead(worker_t *w, const char *why, int close_conn) {
             job_event(j, "Job %u (attempt %u) moved back to QUEUED.", j->id, j->attempt);
         }
     }
-    w->cores_free = w->cores_total; w->ram_free = w->ram_total;
-    w->gpu_free = w->gpu_total;     w->running_jobs = 0;
+    deps_on_job_final(NULL);
+    w->cores_free = w->cores_total; 
+    w->ram_free = w->ram_total;
+    w->gpu_free = w->gpu_total;     
+    w->running_jobs = 0;
 
     if (close_conn) conn_close(w->conn_idx, "worker dead");
     schedule_pass();
 }
 
-void sched_worker_lost(uint32_t id) {
+void sched_worker_lost(uint32_t id)
+ {
     worker_t *w = worker_find(id);
     if (!w || w->state == WORKER_DEAD) return;
     if (w->state == WORKER_DRAINING && w->running_jobs == 0) {   /* clean exit, not a failure */
@@ -213,15 +229,19 @@ void sched_worker_lost(uint32_t id) {
     sched_worker_dead(w, "connection lost", 0);   /* socket is already closing */
 }
 
-void sched_check_workers(void) {
+void sched_check_workers(void)
+ {
     long long now = now_ms();
     for (int i = 0; i < nworkers; i++) {
         worker_t *w = &workers[i];
         if (w->state == WORKER_DEAD) continue;
         long long silent = now - w->last_hb_ms;
-        if (silent >= DEAD_MS) {
+        if (silent >= DEAD_MS)
+        {
             sched_worker_dead(w, "3 missed heartbeats", 1);
-        } else if (silent >= SUSPECT_MS && w->state == WORKER_ALIVE) {
+        } 
+        else if (silent >= SUSPECT_MS && w->state == WORKER_ALIVE)
+         {
             w->state = WORKER_SUSPECTED;
             log_line("SCHEDULER", "Worker %u -> SUSPECTED (missed heartbeat)", w->id);
             warn_owners(w, "SUSPECTED (missed heartbeat)");
@@ -243,7 +263,8 @@ void sched_heartbeat(int idx, const msg_hdr_t *h, const void *p) {
     w->cpu_load = hb.cpu_load_pct > 100 ? 100 : hb.cpu_load_pct;
     w->last_hb_ms = now_ms();
     w->missed = 0;
-    if (w->state == WORKER_SUSPECTED) {
+    if (w->state == WORKER_SUSPECTED) 
+    {
         w->state = WORKER_ALIVE;
         log_line("SCHEDULER", "Worker %u SUSPECTED -> ALIVE (heartbeat received)", w->id);
     }
@@ -259,7 +280,8 @@ void sched_heartbeat(int idx, const msg_hdr_t *h, const void *p) {
     schedule_pass();
 }
 
-void sched_drain(int idx) {
+void sched_drain(int idx)
+{
     conn_t *c = &conns[idx];
     if (c->type != CONN_WORKER) return;
     worker_t *w = worker_find(c->worker_id);
@@ -286,14 +308,19 @@ void sched_cancel(int idx, const msg_hdr_t *h, const void *p) {
         log_line("SCHEDULER", "Job %u cancelled by %s", j->id, c->username);
         job_event(j, "Job %u %s -> CANCELLED (requested by %s).", j->id, old, c->username);
         logs_job_finished(j);
+        deps_on_job_final(j);
         r.ok = 1; snprintf(r.msg, sizeof r.msg, "Job %u cancelled", j->id);
     } else if (j->state == JOB_RUNNING) {
         worker_t *w = worker_find(j->worker_id);
         if (j->cancel_by[0]) {
             snprintf(r.msg, sizeof r.msg, "Job %u is already being cancelled", j->id);
-        } else if (!w || w->state == WORKER_DEAD) {
+        } 
+        else if (!w || w->state == WORKER_DEAD)
+        {
             snprintf(r.msg, sizeof r.msg, "Job %u's worker is unavailable", j->id);
-        } else {
+        } 
+        else 
+        {
             safe_strcpy(j->cancel_by, sizeof j->cancel_by, c->username);
             kill_job_t k = { j->id, KILL_CANCEL };
             conn_queue(w->conn_idx, MSG_S_KILL_JOB, &k, sizeof k, NULL, 0);
@@ -301,7 +328,8 @@ void sched_cancel(int idx, const msg_hdr_t *h, const void *p) {
                      j->id, c->username);
             r.ok = 1; snprintf(r.msg, sizeof r.msg, "Cancel sent for Job %u", j->id);
         }
-    } else {
+    } else 
+    {
         snprintf(r.msg, sizeof r.msg, "Job %u already %s", j->id, job_state_str(j->state));
     }
     conn_queue(idx, MSG_SIMPLE_REPLY, &r, sizeof r, NULL, 0);
