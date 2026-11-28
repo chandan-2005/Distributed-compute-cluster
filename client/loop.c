@@ -193,7 +193,7 @@ int loop_run(Session *session, ClientConfig *config) {
                 // Ctrl+C also gives up on a reply that is taking too long
                 got_sigint = 0;
                 awaiting = 0;
-                logs_abort();
+                logs_interrupt(session);
                 printf("\n");
                 print_prompt();
             }

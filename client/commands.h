@@ -35,6 +35,10 @@ int logs_end_partial_line(void);
 // Forgets the open logs request, so late data for it is ignored.
 void logs_abort(void);
 
+// Called on Ctrl+C: if logs -f is running, tells the scheduler to stop
+// streaming, then forgets the request.
+void logs_interrupt(Session *session);
+
 // MSG_ERROR and MSG_SIMPLE_REPLY both carry one line of text.
 void show_simple_reply(const void *payload, uint32_t len);
 

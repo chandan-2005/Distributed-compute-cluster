@@ -95,3 +95,13 @@ void logs_abort(void) {
     logs_job = 0;
     following = 0;
 }
+
+void logs_interrupt(Session *session) {
+    if (following) {
+        // job_id 0 tells the scheduler to stop streaming to this client
+        logs_req_t stop;
+        memset(&stop, 0, sizeof stop);
+        session_send(session, MSG_LOGS, &stop, sizeof stop);
+    }
+    logs_abort();
+}

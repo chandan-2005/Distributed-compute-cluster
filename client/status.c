@@ -28,6 +28,11 @@ int cmd_status(Session *session, char *args) {
     return 1;
 }
 
+static int is_finished(uint32_t state) {
+    return state == JOB_COMPLETED || state == JOB_FAILED ||
+           state == JOB_CANCELLED || state == JOB_FAILED_PERMANENT;
+}
+
 void show_status_reply(const void *payload, uint32_t len) {
     if (len != sizeof(status_reply_t)) {
         printf("[Client] Malformed reply from the scheduler.\n");
@@ -53,6 +58,18 @@ void show_status_reply(const void *payload, uint32_t len) {
         printf("[Job %u] Assigned to: Worker %u\n", s.job_id, s.worker_id);
     else
         printf("[Job %u] Assigned to: None\n", s.job_id);
+
+    if (s.attempt > 1)
+        printf("[Job %u] Attempt: %u of %d\n", s.job_id, s.attempt, MAX_JOB_ATTEMPTS);
+
+    if (s.state == JOB_RUNNING) {
+        printf("[Job %u] Current RAM: %uMB / %uMB limit\n",
+               s.job_id, s.cur_ram_mb, s.ram_mb);
+        printf("[Job %u] Page faults: %u\n", s.job_id, s.page_faults);
+        printf("[Job %u] CPU time: %.1fs\n", s.job_id, s.cpu_time_ms / 1000.0);
+    } else if (is_finished(s.state)) {
+        printf("[Job %u] Peak RAM: %uMB\n", s.job_id, s.peak_ram_mb);
+    }
 
     if (s.reason[0] != '\0')
         printf("[Job %u] Reason: %s\n", s.job_id, s.reason);
