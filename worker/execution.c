@@ -401,7 +401,7 @@ int execute_job(Job *job, int worker_id)
         _exit(127);
     }
 
-    setpgid(pid, pid);   /* avoid a race with the child's own call */
+    setpgid(pid, pid);   /* avoid a race with the child's own call and to terminate all child at a time*/ 
 
     job->pid = pid;
     job->start_ms = now_ms();
@@ -427,5 +427,5 @@ void kill_job_process(Job *job, int worker_id)
                "Job %u killed with SIGKILL (PID: %d).",
                job->job_id, (int)job->pid);
 
-    log_worker(worker_id, "[OSN_KILLED]");
+    log_worker(worker_id, "KILLED");
 }

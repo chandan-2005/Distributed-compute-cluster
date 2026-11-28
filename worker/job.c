@@ -6,14 +6,21 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 #include "job.h"
+#include "execution.h"
 #include "../common/log.h"
 
 #define RX_INITIAL_CAPACITY   (64 * 1024)
 #define RX_MIN_FREE           4096
 #define RX_SHRINK_THRESHOLD   (1024 * 1024)
 #define RX_LIMIT              (sizeof(msg_hdr_t) + (size_t)MAX_PAYLOAD_BYTES)
+
+/* Most output sent when a job is cancelled (a runaway job could have
+ * written far more than the scheduler keeps anyway). */
+#define CANCEL_FLUSH_LIMIT    (1024 * 1024)
 
 // --------------------------------------------------
 // Job list helpers
@@ -272,6 +279,147 @@ static int handle_binary(WorkerState *worker,
     return 0;
 }
 
+/* Sends whatever the job wrote to output.log that the periodic output
+ * check has not forwarded yet (Section 5B: remainder before the report). */
+static int send_remaining_output(WorkerState *worker, Job *job)
+{
+    if (job->output_fd < 0)
+        return 0;
+
+    unsigned char buf[8192];
+    size_t sent = 0;
+
+    while (sent < CANCEL_FLUSH_LIMIT)
+    {
+        ssize_t n = pread(job->output_fd, buf, sizeof(buf),
+                          job->output_offset);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+
+        if (n <= 0)
+            return 0;   /* EOF (or unreadable): nothing more to send */
+
+        output_chunk_t chunk;
+
+        chunk.job_id = job->job_id;
+        chunk.len = (uint32_t)n;
+
+        if (send_msg2(worker->scheduler_fd, MSG_W_OUTPUT,
+                      &chunk, sizeof(chunk),
+                      buf, (uint32_t)n) < 0)
+            return -1;
+
+        job->output_offset += n;
+        sent += (size_t)n;
+    }
+
+    return 0;
+}
+
+
+static int handle_cancel(WorkerState *worker,
+                         const void *payload,
+                         uint32_t len)
+{
+    if (len != sizeof(kill_job_t)) {
+        log_worker(worker->worker_id,
+                   "Invalid kill message size (%u bytes).", len);
+        return -1;
+    }
+
+    kill_job_t msg;
+
+    memcpy(&msg, payload, sizeof(msg));
+
+    /* Preempt / migrate kills belong to Milestones 3 and 4, and the
+     * wall-clock timeout is enforced by the worker itself.  None of them
+     * may be reported as a user cancellation. */
+    if (msg.reason != KILL_CANCEL) {
+        log_worker(worker->worker_id,
+                   "Kill reason %u for Job %u is not supported yet; "
+                   "ignored.", msg.reason, msg.job_id);
+        return 0;
+    }
+
+    Job *job = find_job(worker, msg.job_id);
+
+    if (!job) {
+        log_worker(worker->worker_id,
+                   "Cancel for unknown Job %u ignored.", msg.job_id);
+        return 0;
+    }
+
+    /* Already finished on its own: monitor_jobs() reports the real
+     * result (COMPLETED / FAILED). */
+    if (job->status == WJOB_COMPLETED || job->status == WJOB_FAILED) {
+        log_worker(worker->worker_id,
+                   "Cancel for Job %u ignored (already finished).",
+                   msg.job_id);
+        return 0;
+    }
+
+    int was_running = (job->pid > 0);
+
+    if (was_running) {
+        /* 1. SIGKILL the whole process group. */
+        kill_job_process(job, worker->worker_id);
+
+        /* 2. Reap it.  SIGKILL cannot be caught, so this returns
+         *    promptly; ECHILD means it was already reaped. */
+        pid_t r;
+
+        do {
+            r = waitpid(job->pid, NULL, 0);
+        } while (r < 0 && errno == EINTR);
+
+        if (r < 0 && errno != ECHILD)
+            log_worker(worker->worker_id,
+                       "waitpid failed for Job %u: %s.",
+                       msg.job_id, strerror(errno));
+
+        job->pid = -1;
+    }
+
+    uint32_t job_id = job->job_id;
+    uint32_t cores  = job->cores;
+    uint32_t ram_mb = job->ram_mb;
+
+    job_done_t done;
+
+    memset(&done, 0, sizeof(done));
+
+    done.job_id      = job_id;
+    done.final_state = JOB_CANCELLED;
+    done.exit_code   = -1;
+    done.term_signal = was_running ? SIGKILL : 0;
+    done.peak_ram_mb = job->peak_ram_mb;
+    snprintf(done.diagnosis, sizeof(done.diagnosis),
+             "Cancelled by user request");
+
+    /* 3 + 4. Remaining output, then the final report. */
+    int rc = 0;
+
+    if (send_remaining_output(worker, job) < 0 ||
+        send_msg(worker->scheduler_fd, MSG_W_JOB_DONE,
+                 &done, sizeof(done)) < 0) {
+        log_worker(worker->worker_id,
+                   "Could not report Job %u as CANCELLED: %s.",
+                   job_id, strerror(errno));
+        rc = -1;   /* connection is gone; the caller handles that */
+    }
+
+    /* 5. Temp dir, output fd, binary and the job entry itself. */
+    cleanup_job_directory(job);
+    remove_job(worker, job);
+
+    log_worker(worker->worker_id,
+               "Job %u CANCELLED (released %u cores, %uMB RAM).",
+               job_id, cores, ram_mb);
+
+    return rc;
+}
+
 static int dispatch_message(WorkerState *worker,
                             const msg_hdr_t *hdr,
                             const void *payload)
@@ -284,9 +432,11 @@ static int dispatch_message(WorkerState *worker,
     case MSG_S_BINARY:
         return handle_binary(worker, payload, hdr->len);
 
+    case MSG_S_KILL_JOB:
+        return handle_cancel(worker, payload, hdr->len);
+
     case MSG_S_BINARY_CACHED:   /* Milestone 3 */
     case MSG_S_CHECKPOINT:      /* Milestone 4 */
-    case MSG_S_KILL_JOB:        /* Milestone 2 */
     case MSG_S_MIGRATE_JOB:     /* Milestone 4 */
         log_worker(worker->worker_id,
                    "Message type %u is not supported yet; ignored.",
