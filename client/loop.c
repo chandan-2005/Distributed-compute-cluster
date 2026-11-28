@@ -120,6 +120,7 @@ static void print_help(void) {
     printf("  help    show this list\n");
     printf("  nodes   list every worker and its free resources\n");
     printf("  submit  submit <binary> -cores <n> -ram <MB> -time <sec> -prio <1-3> [-gpu <n>]\n");
+    printf("          [-depends-on <ids>] [-group <id>] [-preemptible] [-every <sec>]\n");
     printf("  status  show a job's state and worker: status <job_id>\n");
     printf("  logs    print a job's output: logs <job_id> [-f] (-f follows it live)\n");
     printf("  cancel  cancel a queued, waiting or running job: cancel <job_id>\n");
