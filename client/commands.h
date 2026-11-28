@@ -9,9 +9,14 @@
 // (NULL if there was nothing). Each one returns 1 if it sent a request and
 // a reply is now expected, 0 if it finished on its own.
 int cmd_nodes(Session *session, char *args);
+int cmd_cancel(Session *session, char *args);
 int cmd_submit(Session *session, char *args);
 int cmd_status(Session *session, char *args);
 int cmd_logs(Session *session, char *args);
+
+// Reads a job id from one token of a command line. Returns 0 on success,
+// -1 if the text is missing or is not a positive whole number.
+int parse_job_id(const char *text, uint32_t *id);
 
 // Reply printers, called with the payload of the matching message.
 void show_nodes_reply(const void *payload, uint32_t len);

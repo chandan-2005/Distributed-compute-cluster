@@ -1,9 +1,42 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #include "commands.h"
 #include "common.h"
 #include "protocol.h"
+
+int parse_job_id(const char *text, uint32_t *id) {
+    if (text == NULL || text[0] == '-')
+        return -1;
+
+    char *end;
+    errno = 0;
+    unsigned long v = strtoul(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || v == 0 || v > UINT32_MAX)
+        return -1;
+
+    *id = (uint32_t)v;
+    return 0;
+}
+
+int cmd_cancel(Session *session, char *args) {
+    char *id_text = args ? strtok(args, " \t") : NULL;
+    char *extra = id_text ? strtok(NULL, " \t") : NULL;
+
+    id_req_t req;
+    if (extra != NULL || parse_job_id(id_text, &req.id) < 0) {
+        printf("Usage: cancel <job_id>\n");
+        return 0;
+    }
+
+    if (session_send(session, MSG_CANCEL, &req, sizeof req) < 0) {
+        printf("[Client] Could not send the request to the scheduler.\n");
+        return 0;
+    }
+    return 1;
+}
 
 int cmd_nodes(Session *session, char *args) {
     (void)args;

@@ -1,7 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
 
 #include "commands.h"
 #include "common.h"
@@ -14,20 +13,12 @@ int cmd_status(Session *session, char *args) {
     char *id_text = args ? strtok(args, " \t") : NULL;
     char *extra = id_text ? strtok(NULL, " \t") : NULL;
 
-    char *end = NULL;
-    unsigned long id = 0;
-    if (id_text != NULL) {
-        errno = 0;
-        id = strtoul(id_text, &end, 10);
-    }
-
-    if (id_text == NULL || extra != NULL || *end != '\0' || errno != 0 ||
-        id_text[0] == '-' || id == 0 || id > UINT32_MAX) {
+    id_req_t req;
+    if (extra != NULL || parse_job_id(id_text, &req.id) < 0) {
         printf("Usage: status <job_id>\n");
         return 0;
     }
 
-    id_req_t req = { (uint32_t)id };
     if (session_send(session, MSG_STATUS, &req, sizeof req) < 0) {
         printf("[Client] Could not send the request to the scheduler.\n");
         return 0;

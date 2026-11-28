@@ -1,7 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
 
 #include "commands.h"
 #include "common.h"
@@ -25,22 +24,12 @@ int cmd_logs(Session *session, char *args) {
         extra = strtok(NULL, " \t");
     }
 
-    char *end = NULL;
-    unsigned long id = 0;
-    if (id_text != NULL) {
-        errno = 0;
-        id = strtoul(id_text, &end, 10);
-    }
-
-    if (id_text == NULL || extra != NULL || *end != '\0' || errno != 0 ||
-        id_text[0] == '-' || id == 0 || id > UINT32_MAX) {
+    logs_req_t req;
+    memset(&req, 0, sizeof req);
+    if (extra != NULL || parse_job_id(id_text, &req.job_id) < 0) {
         printf("Usage: logs <job_id> [-f]\n");
         return 0;
     }
-
-    logs_req_t req;
-    memset(&req, 0, sizeof req);
-    req.job_id = (uint32_t)id;
     req.follow = (uint32_t)follow;
 
     if (session_send(session, MSG_LOGS, &req, sizeof req) < 0) {
