@@ -26,6 +26,8 @@ typedef struct {
     uint32_t id;
     char    *out;          /* last 64 KB of output, malloc'd lazily */
     uint32_t out_len;
+    uint32_t ndeps;
+    uint32_t dep_ids[MAX_DEPS];     /* resolved job ids (groups already expanded) */
     int      conn_idx;              /* owning client's conn slot, -1 if gone */
     char     owner[MAX_USERNAME_LEN];
     char     path[MAX_PATH_LEN];
