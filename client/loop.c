@@ -172,12 +172,34 @@ static int drain_messages(Session *session) {
     return r;
 }
 
+// The scheduler forgets a client's pending request when the connection
+// drops, so nothing from the old connection is waited for any more.
+static void reset_connection_state(void) {
+    awaiting = 0;
+    logs_abort();
+}
+
+// Leaves the loop because the connection is gone. SIGINT goes back to its
+// default, so Ctrl+C stops a reconnect that takes too long.
+static int connection_lost(void) {
+    printf("\n[Client] Connection to scheduler lost.\n");
+    signal(SIGINT, SIG_DFL);
+    return LOOP_LOST;
+}
+
 int loop_run(Session *session, ClientConfig *config) {
     (void)config;
+    reset_connection_state();
     install_sigint_handler();
-    print_prompt();
+    if (!stdin_closed)
+        print_prompt();
 
     for (;;) {
+        if (stdin_closed && !awaiting) {
+            printf("\n");
+            return LOOP_QUIT;
+        }
+
         // stdin is left alone while a reply is pending, so output stays in order
         int stdin_fd = (awaiting || stdin_closed) ? -1 : STDIN_FILENO;
         struct pollfd pfds[2] = {
@@ -188,7 +210,7 @@ int loop_run(Session *session, ClientConfig *config) {
         int ready = poll(pfds, 2, -1);
         if (ready < 0) {
             if (errno != EINTR)
-                return 1;
+                return connection_lost();
             if (got_sigint) {
                 // Ctrl+C also gives up on a reply that is taking too long
                 got_sigint = 0;
@@ -201,31 +223,20 @@ int loop_run(Session *session, ClientConfig *config) {
         }
 
         if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-            if (session_fill(session) < 0 || drain_messages(session) < 0) {
-                printf("\n[Client] Connection to scheduler lost.\n");
-                return 1;
-            }
+            if (session_fill(session) < 0 || drain_messages(session) < 0)
+                return connection_lost();
         }
 
         if (pfds[0].revents & (POLLIN | POLLHUP)) {
             char line[LINE_MAX_LEN];
             if (fgets(line, sizeof line, stdin) == NULL) {
                 stdin_closed = 1;
-                if (!awaiting) {
-                    printf("\n");
-                    return 0;
-                }
             } else {
                 if (handle_line(session, line))
-                    return 0;
+                    return LOOP_QUIT;
                 if (!awaiting)
                     print_prompt();
             }
-        }
-
-        if (stdin_closed && !awaiting) {
-            printf("\n");
-            return 0;
         }
     }
 }

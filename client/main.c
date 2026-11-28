@@ -6,6 +6,7 @@
 #include "connect.h"
 #include "login.h"
 #include "loop.h"
+#include "reconnect.h"
 #include "session.h"
 
 int main(int argc, char *argv[]) {
@@ -29,7 +30,17 @@ int main(int argc, char *argv[]) {
 
     Session session;
     session_init(&session, fd);
-    int status = loop_run(&session, &config);
+
+    int status;
+    while ((status = loop_run(&session, &config)) == LOOP_LOST) {
+        session_close(&session);
+
+        fd = reconnect_scheduler(&config);
+        if (fd < 0)
+            return 1;
+        session_init(&session, fd);
+    }
+
     session_close(&session);
     return status;
 }
