@@ -11,15 +11,12 @@
 #include <sys/wait.h>
 #include <time.h>
 
-#ifdef __APPLE__
-#include <libproc.h>
-#endif
-
 #include "worker.h"
 #include "args.h"
 #include "execution.h"
 #include "discovery.h"
 #include "job.h"
+#include "telemetry.h"
 #include "../common/protocol.h"
 #include "../common/common.h"
 #include "../common/net.h"
@@ -115,8 +112,11 @@ static int report_job_done(WorkerState *worker, Job *job)
     memset(&done, 0, sizeof(done));
 
     done.job_id = job->job_id;
-    done.final_state = (job->status == WJOB_COMPLETED) ? JOB_COMPLETED
-                                                       : JOB_FAILED;
+    switch (job->status) {
+    case WJOB_COMPLETED: done.final_state = JOB_COMPLETED; break;
+    case WJOB_CANCELLED: done.final_state = JOB_CANCELLED; break;
+    default:             done.final_state = JOB_FAILED;    break;
+    }
     done.exit_code = job->exit_code;
     done.term_signal = job->term_signal;
     done.peak_ram_mb = job->peak_ram_mb;
@@ -143,7 +143,8 @@ static int finalize_job(WorkerState *worker, Job *job)
     log_worker(worker->worker_id,
                "Job %u final report sent (%s).",
                job->job_id,
-               job->status == WJOB_COMPLETED ? "COMPLETED" : "FAILED");
+               job->status == WJOB_COMPLETED ? "COMPLETED" :
+               job->status == WJOB_CANCELLED ? "CANCELLED" : "FAILED");
 
     cleanup_job_directory(job);
     remove_job(worker, job);
@@ -295,15 +296,10 @@ static void enforce_limits(WorkerState *worker, Job *job, long long now)
     }
 
 #ifdef __APPLE__
-    /* macOS ignores RLIMIT_AS, so watch resident memory instead. */
-    struct proc_taskinfo info;
-
-    int n = proc_pidinfo(job->pid, PROC_PIDTASKINFO, 0,
-                         &info, sizeof(info));
-
-    if (n == (int)sizeof(info) &&
-        info.pti_resident_size >
-            (uint64_t)job->ram_mb * 1024ULL * 1024ULL) {
+    /* macOS ignores RLIMIT_AS, so watch resident memory instead.
+     * cur_ram_mb (rounded up) was refreshed by update_job_telemetry()
+     * at the start of this tick, so this is "resident > ram" exactly. */
+    if (job->cur_ram_mb > job->ram_mb) {
 
         job->kill_reason = WORKER_KILL_MEMORY;
 
@@ -328,6 +324,11 @@ int monitor_jobs(WorkerState *worker)
         Job *next = job->next;
 
         if (job->status == WJOB_RUNNING && job->pid > 0) {
+
+            /* Live RAM / page faults / CPU time for heartbeats and the
+             * peak RAM.  Sampled before waitpid() so the last reading
+             * before the job ends is not lost. */
+            update_job_telemetry(job);
 
             int status = 0;
 
@@ -362,9 +363,6 @@ int monitor_jobs(WorkerState *worker)
 
                 enforce_limits(worker, job, now);
             }
-
-            // TODO (Milestone 2):
-            // Collect live telemetry for heartbeats.
         }
 
         if (job->status == WJOB_RUNNING) {
@@ -379,7 +377,8 @@ int monitor_jobs(WorkerState *worker)
             }
         }
         else if (job->status == WJOB_COMPLETED ||
-                 job->status == WJOB_FAILED) {
+                 job->status == WJOB_FAILED ||
+                 job->status == WJOB_CANCELLED) {
 
             if (finalize_job(worker, job) < 0)
                 return -1;
@@ -391,17 +390,7 @@ int monitor_jobs(WorkerState *worker)
     return 0;
 }
 
-// --------------------------------------------------
-// Send heartbeat (Milestone 2)
-// --------------------------------------------------
 
-void send_heartbeat(WorkerState *worker)
-{
-    (void)worker;
-
-    // TODO:
-    // Send worker resource usage and job telemetry.
-}
 
 // --------------------------------------------------
 // Handle admin commands (Milestone 2)
@@ -452,7 +441,7 @@ int worker_event_loop(WorkerState *worker)
         int ready = poll(
             fds,
             2,
-            MONITOR_INTERVAL
+            heartbeat_wait_ms(worker, MONITOR_INTERVAL)
         );
 
         if (ready < 0) {
@@ -504,9 +493,8 @@ int worker_event_loop(WorkerState *worker)
             return 0;
         }
 
-        // TODO:
-        // Schedule and send heartbeats.
-        // send_heartbeat(worker);
+        // Heartbeat (every HEARTBEAT_INTERVAL_SEC)
+        maybe_send_heartbeat(worker);
     }
 
     return 1;
@@ -547,6 +535,7 @@ static void shutdown_connection(WorkerState *worker)
 
     worker->rx_used = 0;
     worker->worker_id = -1;
+    worker->last_heartbeat_ms = 0;   /* first heartbeat is sent at once */
 }
 
 static void setup_signals(void)

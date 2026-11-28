@@ -17,7 +17,8 @@ typedef enum {
     WJOB_STARTING,
     WJOB_RUNNING,
     WJOB_COMPLETED,        /* exited with code 0, report pending       */
-    WJOB_FAILED            /* failed for any reason, report pending    */
+    WJOB_FAILED,           /* failed for any reason, report pending    */
+    WJOB_CANCELLED         /* killed on the scheduler's request, report pending */
 } JobStatus;
 
 /* Extra kill reason used only inside the worker (protocol.h has 1..4). */
@@ -62,6 +63,12 @@ typedef struct Job {
     int exit_code;
     int term_signal;
     uint32_t peak_ram_mb;
+
+    // Live telemetry (5D), refreshed by update_job_telemetry()
+    uint32_t cur_ram_mb;        /* resident memory right now             */
+    uint32_t page_faults;       /* minor + major                         */
+    uint32_t cpu_time_ms;       /* user + system CPU time                */
+
     char diagnosis[MAX_REASON_LEN];
 
     // Linked list
@@ -84,6 +91,9 @@ typedef struct {
 
     // stdin (admin commands) still usable?
     int stdin_open;
+
+    // Heartbeat timer (0 = nothing sent yet)
+    long long last_heartbeat_ms;
 
 } WorkerState;
 
