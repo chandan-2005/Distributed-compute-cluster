@@ -427,5 +427,5 @@ void kill_job_process(Job *job, int worker_id)
                "Job %u killed with SIGKILL (PID: %d).",
                job->job_id, (int)job->pid);
 
-    log_worker(worker_id, "KILLED");
+    
 }
