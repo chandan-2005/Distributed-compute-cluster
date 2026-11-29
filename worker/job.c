@@ -208,6 +208,16 @@ static int handle_assign(WorkerState *worker,
                job->gpu,
                job->time_sec);
 
+    if (worker->draining) {
+        /* The scheduler stops assigning once it has seen MSG_W_DRAIN, so
+         * this job was assigned before that.  The scheduler already
+         * counts it as running here, so it is finished, not dropped. */
+        log_worker(worker->worker_id,
+                   "Job %u arrived while draining (assigned before the "
+                   "scheduler saw the drain); it will be run.",
+                   job->job_id);
+    }
+
     if (msg.has_checkpoint) {
         /* TODO (Milestone 4): MSG_S_CHECKPOINT follows; restore it. */
         log_worker(worker->worker_id,

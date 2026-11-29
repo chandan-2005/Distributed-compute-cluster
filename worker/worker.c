@@ -11,6 +11,8 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ctype.h>
+#include <strings.h>
 
 #include "worker.h"
 #include "args.h"
@@ -34,12 +36,25 @@
 #define RECONNECT_TRIES         3
 #define RECONNECT_DELAY_SEC     2
 
-static volatile sig_atomic_t g_stop = 0;
+/* Worker event loop results. */
+#define LOOP_FATAL    (-1)   /* local error                              */
+#define LOOP_LOST       0    /* scheduler connection lost                */
+#define LOOP_STOPPED    1    /* SIGTERM: kill the jobs and exit          */
+#define LOOP_DRAINED    2    /* drain finished: all jobs done, exit      */
+
+static volatile sig_atomic_t g_stop = 0;    /* SIGTERM: hard stop        */
+static volatile sig_atomic_t g_drain = 0;   /* SIGINT (Ctrl+C): drain    */
 
 static void handle_stop_signal(int sig)
 {
     (void)sig;
     g_stop = 1;
+}
+
+static void handle_drain_signal(int sig)
+{
+    (void)sig;
+    g_drain = 1;
 }
 
 // --------------------------------------------------
@@ -478,8 +493,59 @@ int monitor_jobs(WorkerState *worker)
 
 
 // --------------------------------------------------
-// Handle admin commands (Milestone 2)
+// Graceful draining (Section 9) and admin commands
 // --------------------------------------------------
+
+/*
+ * Begins draining: tells the scheduler (MSG_W_DRAIN, no payload), which
+ * marks this worker DRAINING and stops assigning it jobs.  The event loop
+ * keeps heartbeating and monitoring, and exits once no jobs are left.
+ * Both the "drain" command and Ctrl+C end up here.
+ */
+static void start_drain(WorkerState *worker)
+{
+    if (worker->draining) {
+        log_worker(worker->worker_id,
+                   "Already draining (%d active jobs).", worker->job_count);
+        return;
+    }
+
+    worker->draining = 1;
+
+    log_worker(worker->worker_id, "Draining initiated locally.");
+
+    if (send_msg(worker->scheduler_fd, MSG_W_DRAIN, NULL, 0) < 0)
+        log_worker(worker->worker_id,
+                   "Could not tell the scheduler about the drain: %s",
+                   strerror(errno));
+
+    log_worker(worker->worker_id,
+               "Waiting for %d active job(s) to finish...",
+               worker->job_count);
+}
+
+/* Runs one stdin line: only "drain" exists (there is deliberately no
+ * client command for it). */
+static void run_admin_command(WorkerState *worker, char *line)
+{
+    while (isspace((unsigned char)*line))
+        line++;
+
+    size_t len = strlen(line);
+
+    while (len > 0 && isspace((unsigned char)line[len - 1]))
+        line[--len] = '\0';
+
+    if (len == 0)
+        return;
+
+    if (strcasecmp(line, "drain") == 0)
+        start_drain(worker);
+    else
+        log_worker(worker->worker_id,
+                   "Unknown admin command '%s' (available: drain).",
+                   line);
+}
 
 void handle_admin_commands(WorkerState *worker)
 {
@@ -489,15 +555,21 @@ void handle_admin_commands(WorkerState *worker)
      * Always consume the input: leaving it unread would make poll()
      * return immediately forever (busy loop).
      */
-    ssize_t n = read(STDIN_FILENO, buffer, sizeof(buffer));
+    ssize_t n = read(STDIN_FILENO, buffer, sizeof(buffer) - 1);
 
     if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
         worker->stdin_open = 0;   /* EOF or closed stdin: stop polling it */
         return;
     }
 
-    // TODO (Milestone 2):
-    // Parse "drain" and start graceful draining.
+    if (n < 0)
+        return;
+
+    buffer[n] = '\0';
+
+    for (char *line = strtok(buffer, "\r\n"); line != NULL;
+         line = strtok(NULL, "\r\n"))
+        run_admin_command(worker, line);
 }
 
 // --------------------------------------------------
@@ -505,14 +577,20 @@ void handle_admin_commands(WorkerState *worker)
 // --------------------------------------------------
 
 /*
- * Returns 0 if the scheduler connection was lost (caller reconnects),
- * 1 if the worker was asked to stop, -1 on a fatal local error.
+ * Returns LOOP_LOST if the scheduler connection was lost (caller
+ * reconnects), LOOP_STOPPED if the worker was asked to stop (SIGTERM),
+ * LOOP_DRAINED once a requested drain has finished, LOOP_FATAL on a
+ * fatal local error.
  */
 int worker_event_loop(WorkerState *worker)
 {
     struct pollfd fds[2];
 
     while (!g_stop) {
+
+        /* Ctrl+C is handled exactly like the "drain" command. */
+        if (g_drain && !worker->draining)
+            start_drain(worker);
 
         fds[0].fd = worker->scheduler_fd;
         fds[0].events = POLLIN;
@@ -538,7 +616,7 @@ int worker_event_loop(WorkerState *worker)
                        "poll failed: %s",
                        strerror(errno));
 
-            return -1;
+            return LOOP_FATAL;
         }
 
         // Scheduler communication
@@ -551,7 +629,7 @@ int worker_event_loop(WorkerState *worker)
                 log_worker(worker->worker_id,
                            "Scheduler connection lost or protocol error");
 
-                return 0;
+                return LOOP_LOST;
             }
         }
 
@@ -561,7 +639,7 @@ int worker_event_loop(WorkerState *worker)
             log_worker(worker->worker_id,
                        "Scheduler connection lost");
 
-            return 0;
+            return LOOP_LOST;
         }
 
         // Admin commands
@@ -575,14 +653,25 @@ int worker_event_loop(WorkerState *worker)
             log_worker(worker->worker_id,
                        "Scheduler connection lost while reporting");
 
-            return 0;
+            return LOOP_LOST;
         }
 
         // Heartbeat (every HEARTBEAT_INTERVAL_SEC)
         maybe_send_heartbeat(worker);
+
+        // Drain finished: every job has run, sent its output and report.
+        if (worker->draining && worker->job_count == 0) {
+
+            log_worker(worker->worker_id,
+                       "Drain complete (%d active jobs). "
+                       "Exiting gracefully.",
+                       worker->job_count);
+
+            return LOOP_DRAINED;
+        }
     }
 
-    return 1;
+    return LOOP_STOPPED;
 }
 
 // --------------------------------------------------
@@ -632,8 +721,12 @@ static void setup_signals(void)
     sigemptyset(&action.sa_mask);
     action.sa_flags = 0;   /* no SA_RESTART: poll() must wake up */
 
-    sigaction(SIGINT, &action, NULL);
+    /* SIGTERM: hard stop (kills the jobs). */
     sigaction(SIGTERM, &action, NULL);
+
+    /* SIGINT (Ctrl+C): graceful drain, same as typing "drain". */
+    action.sa_handler = handle_drain_signal;
+    sigaction(SIGINT, &action, NULL);
 
     /* A dead scheduler must give send() an error, not kill the worker. */
     signal(SIGPIPE, SIG_IGN);
@@ -682,7 +775,7 @@ int main(int argc, char *argv[])
         int tries = connected_before ? RECONNECT_TRIES : 1;
         int tcp_fd = -1;
 
-        for (int t = 0; t < tries && !g_stop; t++) {
+        for (int t = 0; t < tries && !g_stop && !g_drain; t++) {
 
             tcp_fd = discovery(&config, &worker);
 
@@ -695,6 +788,14 @@ int main(int argc, char *argv[])
 
         if (g_stop)
             break;
+
+        if (tcp_fd < 0 && g_drain) {
+
+            log_worker(-1,
+                       "Drain requested before connecting: nothing to "
+                       "drain. Exiting.");
+            break;
+        }
 
         if (tcp_fd < 0) {
 
@@ -712,20 +813,28 @@ int main(int argc, char *argv[])
 
         int result = worker_event_loop(&worker);
 
-        if (result == 1)
+        if (result == LOOP_STOPPED)
             log_worker(worker.worker_id,
                        "Stop requested. Killing running jobs and "
                        "exiting.");
 
+        /* For LOOP_DRAINED there are no jobs left: this just closes the
+         * socket, which is how the scheduler sees the worker leave. */
         shutdown_connection(&worker);
 
-        if (result != 0) {
-            exit_code = (result < 0) ? 1 : 0;
-            break;
+        if (result == LOOP_LOST && !worker.draining) {
+            log_worker(-1, "Connection lost. Looking for the scheduler "
+                           "again...");
+            continue;
         }
 
-        log_worker(-1, "Connection lost. Looking for the scheduler "
-                       "again...");
+        /* A draining worker whose connection dropped does not come back:
+         * its jobs were killed (the scheduler reschedules them). */
+        if (result == LOOP_LOST)
+            log_worker(-1, "Connection lost while draining. Exiting.");
+
+        exit_code = (result == LOOP_FATAL) ? 1 : 0;
+        break;
     }
 
     shutdown_connection(&worker);

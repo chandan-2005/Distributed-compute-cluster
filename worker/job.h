@@ -92,6 +92,10 @@ typedef struct {
     // stdin (admin commands) still usable?
     int stdin_open;
 
+    // Graceful drain (Section 9): set by the "drain" command or Ctrl+C.
+    // The worker keeps its jobs and heartbeats, then exits when none left.
+    int draining;
+
     // Heartbeat timer (0 = nothing sent yet)
     long long last_heartbeat_ms;
 
