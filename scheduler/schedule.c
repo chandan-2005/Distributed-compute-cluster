@@ -8,6 +8,8 @@
 #include "schedule.h"
 #include "logs.h"
 #include "deps.h"
+#include "preempt.h"
+
 
 #define SUSPECT_MS 2500    /* ~1 missed heartbeat (2 s) plus jitter margin */
 #define DEAD_MS    6000    /* ~3 missed heartbeats */
@@ -106,22 +108,36 @@ void schedule_pass(void)
     if (n == 0) return;
     qsort(order, n, sizeof order[0], sched_use_priority ? cmp_prio : cmp_fifo);
 
-    for (size_t k = 0; k < n; k++) {
+    for (size_t k = 0; k < n; k++) 
+    {
         job_t *j = order[k];
+        if (preempt_hold_active(j)) continue;  
         worker_t *best = NULL, *second = NULL;
+
         int nq = 0;
         for (int i = 0; i < nworkers; i++) {                /* 2. match */
             worker_t *w = &workers[i];
             if (!qualifies(w, j)) continue;
             nq++;
-            if (!best || better(w, best)) { second = best; best = w; }
+            if (!best || better(w, best)) 
+            { 
+                second = best; best = w; 
+            }
             else if (!second || better(w, second)) second = w;
+        }
+        int preempted = 0;
+        if(!best && j->prio==1)
+        {
+            best= preempt_for(j);
+            preempted = best!= NULL;
         }
         if (!best) {                                        /* 4. no match */
             if (sched_use_priority) continue;
             break;                                          /* FIFO: oldest blocks the rest */
         }
-        if (nq > 1)                                         /* 3. choose, and log why */
+        if (preempted)
+            log_line("SCHEDULER", "Job %u -> Worker %u (after preemption)", j->id, best->id);
+        else if (nq > 1)                                         /* 3. choose, and log why */
             log_line("SCHEDULER", "Job %u -> Worker %u (chosen over %u: CPU %u%% vs %u%%)",
                      j->id, best->id, second->id, best->cpu_load, second->cpu_load);
         else
