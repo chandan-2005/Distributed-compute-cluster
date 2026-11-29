@@ -269,11 +269,17 @@ static void apply_limits(const Job *job)
 {
     struct rlimit limit;
 
-    /* 3: CPU time (SIGXCPU).  Wall-clock is enforced by the worker. */
+    /* 3: CPU time.  Wall-clock is enforced by the worker.
+     *
+     * The soft limit (SIGXCPU) is the job's -time.  The hard limit one
+     * second later is only a safety net: with soft == hard Linux skips
+     * SIGXCPU and sends SIGKILL, which the worker could no longer tell
+     * apart from any other kill (Section 5E wants "Wall-clock timeout
+     * exceeded" for a CPU-bound job that hits its limit). */
     rlim_t seconds = job->time_sec > 0 ? job->time_sec : 1;
 
     limit.rlim_cur = seconds;
-    limit.rlim_max = seconds;
+    limit.rlim_max = seconds + 1;
 
     if (setrlimit(RLIMIT_CPU, &limit) < 0)
         _exit(126);

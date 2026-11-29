@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <poll.h>
 #include <errno.h>
@@ -26,6 +27,10 @@
 #define OUTPUT_INTERVAL_MS      450   /* forward new output about this often */
 #define OUTPUT_CHUNK            8192
 #define OUTPUT_MAX_PER_TICK     (64 * 1024)
+/* A job that writes faster than we can forward (an endless printf loop)
+ * must not stall the worker: past this backlog only the tail is kept. */
+#define OUTPUT_BACKLOG_LIMIT    (8 * 1024 * 1024)
+#define OUTPUT_TAIL_KEEP        (1024 * 1024)
 #define RECONNECT_TRIES         3
 #define RECONNECT_DELAY_SEC     2
 
@@ -66,6 +71,34 @@ static int forward_output(WorkerState *worker, Job *job, int drain_all)
 {
     if (job->output_fd < 0)
         return 0;
+
+    /* Runaway writer: skip ahead, keeping the last OUTPUT_TAIL_KEEP bytes
+     * (the scheduler only retains the last 64 KB anyway).  Without this a
+     * final drain could block the event loop long enough for the
+     * scheduler to declare the worker dead. */
+    struct stat st;
+
+    if (fstat(job->output_fd, &st) == 0 &&
+        st.st_size - job->output_offset > OUTPUT_BACKLOG_LIMIT) {
+
+        off_t resume = st.st_size - OUTPUT_TAIL_KEEP;
+        long long skipped = (long long)(resume - job->output_offset);
+        char note[96];
+
+        int len = snprintf(note, sizeof(note),
+                           "\n[... %lld bytes of output skipped ...]\n",
+                           skipped);
+
+        if (send_output_chunk(worker, job->job_id,
+                              note, (uint32_t)len) < 0)
+            return -1;
+
+        job->output_offset = resume;
+
+        log_worker(worker->worker_id,
+                   "Job %u: output backlog too large, skipped %lld bytes.",
+                   job->job_id, skipped);
+    }
 
     char buffer[OUTPUT_CHUNK];
     size_t budget = drain_all ? SIZE_MAX : OUTPUT_MAX_PER_TICK;
@@ -171,7 +204,49 @@ static const char *signal_description(int sig)
     case SIGPIPE: return "SIGPIPE - Broken Pipe";
     case SIGXCPU: return "SIGXCPU - CPU Time Limit Exceeded";
     case SIGXFSZ: return "SIGXFSZ - File Size Limit Exceeded";
-    default:      return "Unknown signal";
+    case SIGQUIT: return "SIGQUIT - Quit";
+    case SIGTRAP: return "SIGTRAP - Trace/Breakpoint Trap";
+    case SIGALRM: return "SIGALRM - Alarm Clock";
+    case SIGSYS:  return "SIGSYS - Bad System Call";
+    default: {
+        const char *name = strsignal(sig);
+        return name != NULL ? name : "Unknown signal";
+    }
+    }
+}
+
+/*
+ * When the worker itself killed the job (wall-clock timeout, memory
+ * limit, cancellation, preemption, migration) it already knows why, so
+ * it reports that reason instead of a signal number (Section 5E).
+ * A job that hit RLIMIT_CPU dies of SIGXCPU: that is the same timeout.
+ * Returns 1 and fills `out` if a reason applies, 0 otherwise.
+ */
+static int describe_worker_kill(const Job *job, int sig,
+                                char *out, size_t size)
+{
+    if (job->kill_reason == KILL_TIMEOUT || sig == SIGXCPU) {
+        snprintf(out, size, "Wall-clock timeout exceeded (%us limit)",
+                 job->time_sec);
+        return 1;
+    }
+
+    switch (job->kill_reason) {
+    case WORKER_KILL_MEMORY:
+        snprintf(out, size, "Memory limit exceeded (%uMB limit)",
+                 job->ram_mb);
+        return 1;
+    case KILL_CANCEL:
+        snprintf(out, size, "Cancelled by user request");
+        return 1;
+    case KILL_PREEMPT:
+        snprintf(out, size, "Preempted by a higher-priority job");
+        return 1;
+    case KILL_MIGRATE:
+        snprintf(out, size, "Migrated to another worker");
+        return 1;
+    default:
+        return 0;
     }
 }
 
@@ -214,15 +289,8 @@ static void record_exit(WorkerState *worker, Job *job, int status)
         job->exit_code = -1;
         job->term_signal = sig;
 
-        if (job->kill_reason == KILL_TIMEOUT || sig == SIGXCPU)
-            snprintf(job->diagnosis, sizeof(job->diagnosis),
-                     "Wall-clock timeout exceeded (%us limit)",
-                     job->time_sec);
-        else if (job->kill_reason == WORKER_KILL_MEMORY)
-            snprintf(job->diagnosis, sizeof(job->diagnosis),
-                     "Memory limit exceeded (%uMB limit)",
-                     job->ram_mb);
-        else
+        if (!describe_worker_kill(job, sig, job->diagnosis,
+                                  sizeof(job->diagnosis)))
             snprintf(job->diagnosis, sizeof(job->diagnosis),
                      "Terminated by signal %d (%s)",
                      sig, signal_description(sig));
@@ -276,11 +344,12 @@ int handle_scheduler_message(WorkerState *worker)
 // Monitor child processes
 // --------------------------------------------------
 
-/* Wall-clock deadline (all platforms) and RSS limit (macOS only). */
-static void enforce_limits(WorkerState *worker, Job *job, long long now)
+/* Wall-clock deadline (all platforms) and RSS limit (macOS only).
+ * Returns 1 if it just killed the job, 0 otherwise. */
+static int enforce_limits(WorkerState *worker, Job *job, long long now)
 {
     if (job->kill_reason != 0)
-        return;   /* already killed, waiting to be reaped */
+        return 0;   /* already killed, waiting to be reaped */
 
     if (job->time_sec > 0 &&
         now - job->start_ms >= (long long)job->time_sec * 1000) {
@@ -292,7 +361,7 @@ static void enforce_limits(WorkerState *worker, Job *job, long long now)
                    job->job_id, job->time_sec);
 
         kill_job_process(job, worker->worker_id);
-        return;
+        return 1;
     }
 
 #ifdef __APPLE__
@@ -308,8 +377,11 @@ static void enforce_limits(WorkerState *worker, Job *job, long long now)
                    job->job_id, job->ram_mb);
 
         kill_job_process(job, worker->worker_id);
+        return 1;
     }
 #endif
+
+    return 0;
 }
 
 /* Returns -1 only if the scheduler connection failed. */
@@ -361,7 +433,20 @@ int monitor_jobs(WorkerState *worker)
             }
             else if (result == 0) {
 
-                enforce_limits(worker, job, now);
+                if (enforce_limits(worker, job, now)) {
+
+                    /* SIGKILL cannot be ignored, so reap right away:
+                     * the failure is then reported in this very tick
+                     * instead of up to 500 ms later. */
+                    do {
+                        result = waitpid(job->pid, &status, 0);
+                    } while (result < 0 && errno == EINTR);
+
+                    if (result == job->pid) {
+                        record_exit(worker, job, status);
+                        job->pid = -1;
+                    }
+                }
             }
         }
 
