@@ -59,6 +59,13 @@ void show_status_reply(const void *payload, uint32_t len) {
     else
         printf("[Job %u] Assigned to: None\n", s.job_id);
 
+    if (s.ndeps > 0 && s.ndeps <= MAX_DEPS) {
+        printf("[Job %u] Depends on:", s.job_id);
+        for (uint32_t i = 0; i < s.ndeps; i++)
+            printf("%s Job %u", i ? "," : "", s.dep_ids[i]);
+        printf("\n");
+    }
+
     if (s.attempt > 1)
         printf("[Job %u] Attempt: %u of %d\n", s.job_id, s.attempt, MAX_JOB_ATTEMPTS);
 
