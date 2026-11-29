@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <poll.h>
 #include <errno.h>
@@ -11,15 +12,12 @@
 #include <sys/wait.h>
 #include <time.h>
 
-#ifdef __APPLE__
-#include <libproc.h>
-#endif
-
 #include "worker.h"
 #include "args.h"
 #include "execution.h"
 #include "discovery.h"
 #include "job.h"
+#include "telemetry.h"
 #include "../common/protocol.h"
 #include "../common/common.h"
 #include "../common/net.h"
@@ -29,6 +27,10 @@
 #define OUTPUT_INTERVAL_MS      450   /* forward new output about this often */
 #define OUTPUT_CHUNK            8192
 #define OUTPUT_MAX_PER_TICK     (64 * 1024)
+/* A job that writes faster than we can forward (an endless printf loop)
+ * must not stall the worker: past this backlog only the tail is kept. */
+#define OUTPUT_BACKLOG_LIMIT    (8 * 1024 * 1024)
+#define OUTPUT_TAIL_KEEP        (1024 * 1024)
 #define RECONNECT_TRIES         3
 #define RECONNECT_DELAY_SEC     2
 
@@ -69,6 +71,34 @@ static int forward_output(WorkerState *worker, Job *job, int drain_all)
 {
     if (job->output_fd < 0)
         return 0;
+
+    /* Runaway writer: skip ahead, keeping the last OUTPUT_TAIL_KEEP bytes
+     * (the scheduler only retains the last 64 KB anyway).  Without this a
+     * final drain could block the event loop long enough for the
+     * scheduler to declare the worker dead. */
+    struct stat st;
+
+    if (fstat(job->output_fd, &st) == 0 &&
+        st.st_size - job->output_offset > OUTPUT_BACKLOG_LIMIT) {
+
+        off_t resume = st.st_size - OUTPUT_TAIL_KEEP;
+        long long skipped = (long long)(resume - job->output_offset);
+        char note[96];
+
+        int len = snprintf(note, sizeof(note),
+                           "\n[... %lld bytes of output skipped ...]\n",
+                           skipped);
+
+        if (send_output_chunk(worker, job->job_id,
+                              note, (uint32_t)len) < 0)
+            return -1;
+
+        job->output_offset = resume;
+
+        log_worker(worker->worker_id,
+                   "Job %u: output backlog too large, skipped %lld bytes.",
+                   job->job_id, skipped);
+    }
 
     char buffer[OUTPUT_CHUNK];
     size_t budget = drain_all ? SIZE_MAX : OUTPUT_MAX_PER_TICK;
@@ -115,8 +145,11 @@ static int report_job_done(WorkerState *worker, Job *job)
     memset(&done, 0, sizeof(done));
 
     done.job_id = job->job_id;
-    done.final_state = (job->status == WJOB_COMPLETED) ? JOB_COMPLETED
-                                                       : JOB_FAILED;
+    switch (job->status) {
+    case WJOB_COMPLETED: done.final_state = JOB_COMPLETED; break;
+    case WJOB_CANCELLED: done.final_state = JOB_CANCELLED; break;
+    default:             done.final_state = JOB_FAILED;    break;
+    }
     done.exit_code = job->exit_code;
     done.term_signal = job->term_signal;
     done.peak_ram_mb = job->peak_ram_mb;
@@ -143,7 +176,8 @@ static int finalize_job(WorkerState *worker, Job *job)
     log_worker(worker->worker_id,
                "Job %u final report sent (%s).",
                job->job_id,
-               job->status == WJOB_COMPLETED ? "COMPLETED" : "FAILED");
+               job->status == WJOB_COMPLETED ? "COMPLETED" :
+               job->status == WJOB_CANCELLED ? "CANCELLED" : "FAILED");
 
     cleanup_job_directory(job);
     remove_job(worker, job);
@@ -170,7 +204,49 @@ static const char *signal_description(int sig)
     case SIGPIPE: return "SIGPIPE - Broken Pipe";
     case SIGXCPU: return "SIGXCPU - CPU Time Limit Exceeded";
     case SIGXFSZ: return "SIGXFSZ - File Size Limit Exceeded";
-    default:      return "Unknown signal";
+    case SIGQUIT: return "SIGQUIT - Quit";
+    case SIGTRAP: return "SIGTRAP - Trace/Breakpoint Trap";
+    case SIGALRM: return "SIGALRM - Alarm Clock";
+    case SIGSYS:  return "SIGSYS - Bad System Call";
+    default: {
+        const char *name = strsignal(sig);
+        return name != NULL ? name : "Unknown signal";
+    }
+    }
+}
+
+/*
+ * When the worker itself killed the job (wall-clock timeout, memory
+ * limit, cancellation, preemption, migration) it already knows why, so
+ * it reports that reason instead of a signal number (Section 5E).
+ * A job that hit RLIMIT_CPU dies of SIGXCPU: that is the same timeout.
+ * Returns 1 and fills `out` if a reason applies, 0 otherwise.
+ */
+static int describe_worker_kill(const Job *job, int sig,
+                                char *out, size_t size)
+{
+    if (job->kill_reason == KILL_TIMEOUT || sig == SIGXCPU) {
+        snprintf(out, size, "Wall-clock timeout exceeded (%us limit)",
+                 job->time_sec);
+        return 1;
+    }
+
+    switch (job->kill_reason) {
+    case WORKER_KILL_MEMORY:
+        snprintf(out, size, "Memory limit exceeded (%uMB limit)",
+                 job->ram_mb);
+        return 1;
+    case KILL_CANCEL:
+        snprintf(out, size, "Cancelled by user request");
+        return 1;
+    case KILL_PREEMPT:
+        snprintf(out, size, "Preempted by a higher-priority job");
+        return 1;
+    case KILL_MIGRATE:
+        snprintf(out, size, "Migrated to another worker");
+        return 1;
+    default:
+        return 0;
     }
 }
 
@@ -213,15 +289,8 @@ static void record_exit(WorkerState *worker, Job *job, int status)
         job->exit_code = -1;
         job->term_signal = sig;
 
-        if (job->kill_reason == KILL_TIMEOUT || sig == SIGXCPU)
-            snprintf(job->diagnosis, sizeof(job->diagnosis),
-                     "Wall-clock timeout exceeded (%us limit)",
-                     job->time_sec);
-        else if (job->kill_reason == WORKER_KILL_MEMORY)
-            snprintf(job->diagnosis, sizeof(job->diagnosis),
-                     "Memory limit exceeded (%uMB limit)",
-                     job->ram_mb);
-        else
+        if (!describe_worker_kill(job, sig, job->diagnosis,
+                                  sizeof(job->diagnosis)))
             snprintf(job->diagnosis, sizeof(job->diagnosis),
                      "Terminated by signal %d (%s)",
                      sig, signal_description(sig));
@@ -275,11 +344,12 @@ int handle_scheduler_message(WorkerState *worker)
 // Monitor child processes
 // --------------------------------------------------
 
-/* Wall-clock deadline (all platforms) and RSS limit (macOS only). */
-static void enforce_limits(WorkerState *worker, Job *job, long long now)
+/* Wall-clock deadline (all platforms) and RSS limit (macOS only).
+ * Returns 1 if it just killed the job, 0 otherwise. */
+static int enforce_limits(WorkerState *worker, Job *job, long long now)
 {
     if (job->kill_reason != 0)
-        return;   /* already killed, waiting to be reaped */
+        return 0;   /* already killed, waiting to be reaped */
 
     if (job->time_sec > 0 &&
         now - job->start_ms >= (long long)job->time_sec * 1000) {
@@ -291,19 +361,14 @@ static void enforce_limits(WorkerState *worker, Job *job, long long now)
                    job->job_id, job->time_sec);
 
         kill_job_process(job, worker->worker_id);
-        return;
+        return 1;
     }
 
 #ifdef __APPLE__
-    /* macOS ignores RLIMIT_AS, so watch resident memory instead. */
-    struct proc_taskinfo info;
-
-    int n = proc_pidinfo(job->pid, PROC_PIDTASKINFO, 0,
-                         &info, sizeof(info));
-
-    if (n == (int)sizeof(info) &&
-        info.pti_resident_size >
-            (uint64_t)job->ram_mb * 1024ULL * 1024ULL) {
+    /* macOS ignores RLIMIT_AS, so watch resident memory instead.
+     * cur_ram_mb (rounded up) was refreshed by update_job_telemetry()
+     * at the start of this tick, so this is "resident > ram" exactly. */
+    if (job->cur_ram_mb > job->ram_mb) {
 
         job->kill_reason = WORKER_KILL_MEMORY;
 
@@ -312,8 +377,11 @@ static void enforce_limits(WorkerState *worker, Job *job, long long now)
                    job->job_id, job->ram_mb);
 
         kill_job_process(job, worker->worker_id);
+        return 1;
     }
 #endif
+
+    return 0;
 }
 
 /* Returns -1 only if the scheduler connection failed. */
@@ -328,6 +396,11 @@ int monitor_jobs(WorkerState *worker)
         Job *next = job->next;
 
         if (job->status == WJOB_RUNNING && job->pid > 0) {
+
+            /* Live RAM / page faults / CPU time for heartbeats and the
+             * peak RAM.  Sampled before waitpid() so the last reading
+             * before the job ends is not lost. */
+            update_job_telemetry(job);
 
             int status = 0;
 
@@ -360,11 +433,21 @@ int monitor_jobs(WorkerState *worker)
             }
             else if (result == 0) {
 
-                enforce_limits(worker, job, now);
-            }
+                if (enforce_limits(worker, job, now)) {
 
-            // TODO (Milestone 2):
-            // Collect live telemetry for heartbeats.
+                    /* SIGKILL cannot be ignored, so reap right away:
+                     * the failure is then reported in this very tick
+                     * instead of up to 500 ms later. */
+                    do {
+                        result = waitpid(job->pid, &status, 0);
+                    } while (result < 0 && errno == EINTR);
+
+                    if (result == job->pid) {
+                        record_exit(worker, job, status);
+                        job->pid = -1;
+                    }
+                }
+            }
         }
 
         if (job->status == WJOB_RUNNING) {
@@ -379,7 +462,8 @@ int monitor_jobs(WorkerState *worker)
             }
         }
         else if (job->status == WJOB_COMPLETED ||
-                 job->status == WJOB_FAILED) {
+                 job->status == WJOB_FAILED ||
+                 job->status == WJOB_CANCELLED) {
 
             if (finalize_job(worker, job) < 0)
                 return -1;
@@ -391,17 +475,7 @@ int monitor_jobs(WorkerState *worker)
     return 0;
 }
 
-// --------------------------------------------------
-// Send heartbeat (Milestone 2)
-// --------------------------------------------------
 
-void send_heartbeat(WorkerState *worker)
-{
-    (void)worker;
-
-    // TODO:
-    // Send worker resource usage and job telemetry.
-}
 
 // --------------------------------------------------
 // Handle admin commands (Milestone 2)
@@ -452,7 +526,7 @@ int worker_event_loop(WorkerState *worker)
         int ready = poll(
             fds,
             2,
-            MONITOR_INTERVAL
+            heartbeat_wait_ms(worker, MONITOR_INTERVAL)
         );
 
         if (ready < 0) {
@@ -504,9 +578,8 @@ int worker_event_loop(WorkerState *worker)
             return 0;
         }
 
-        // TODO:
-        // Schedule and send heartbeats.
-        // send_heartbeat(worker);
+        // Heartbeat (every HEARTBEAT_INTERVAL_SEC)
+        maybe_send_heartbeat(worker);
     }
 
     return 1;
@@ -547,6 +620,7 @@ static void shutdown_connection(WorkerState *worker)
 
     worker->rx_used = 0;
     worker->worker_id = -1;
+    worker->last_heartbeat_ms = 0;   /* first heartbeat is sent at once */
 }
 
 static void setup_signals(void)
