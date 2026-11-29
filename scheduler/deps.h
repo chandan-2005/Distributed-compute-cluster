@@ -1,4 +1,4 @@
-/* deps.h */
+
 #ifndef SCHED_DEPS_H
 #define SCHED_DEPS_H
 #include "state.h"
