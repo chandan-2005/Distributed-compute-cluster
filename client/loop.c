@@ -32,6 +32,8 @@ static const struct {
     { "status", cmd_status },
     { "logs", cmd_logs },
     { "cancel", cmd_cancel },
+    { "crons", cmd_crons },
+    { "cancel-cron", cmd_cancel_cron },
 };
 
 static void on_sigint(int sig) {
@@ -104,6 +106,10 @@ static void handle_message(const msg_hdr_t *hdr, const void *payload) {
         if (show_log_end(payload, hdr->len))
             finish_reply();
         break;
+    case MSG_CRONS_REPLY:
+        show_crons_reply(payload, hdr->len);
+        finish_reply();
+        break;
     case MSG_ERROR:
     case MSG_SIMPLE_REPLY:
         logs_abort();
@@ -124,6 +130,8 @@ static void print_help(void) {
     printf("  status  show a job's state and worker: status <job_id>\n");
     printf("  logs    print a job's output: logs <job_id> [-f] (-f follows it live)\n");
     printf("  cancel  cancel a queued, waiting or running job: cancel <job_id>\n");
+    printf("  crons   list the recurring job templates\n");
+    printf("  cancel-cron  stop a template from spawning jobs: cancel-cron <cron_id>\n");
     printf("  exit    leave the client (also quit, or Ctrl+D)\n");
 }
 

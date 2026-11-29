@@ -42,6 +42,7 @@ The worker needs sudo for privilege dropping; without it, it warns and runs jobs
 | MSG_STATUS, MSG_CANCEL, MSG_MIGRATE, MSG_CANCEL_CRON | id_req_t |
 | MSG_LOGS | logs_req_t |
 | MSG_NODES_REPLY | nodes_reply_t + node_info_t[] |
+| MSG_CRONS_REPLY | crons_reply_t + cron_info_t[] |
 | MSG_STATUS_REPLY | status_reply_t |
 | MSG_EVENT | event_t |
 | MSG_LOG_DATA, MSG_W_OUTPUT | output_chunk_t + bytes |

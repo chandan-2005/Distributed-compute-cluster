@@ -13,6 +13,8 @@ int cmd_cancel(Session *session, char *args);
 int cmd_submit(Session *session, char *args);
 int cmd_status(Session *session, char *args);
 int cmd_logs(Session *session, char *args);
+int cmd_crons(Session *session, char *args);
+int cmd_cancel_cron(Session *session, char *args);
 
 // Reads a job id from one token of a command line. Returns 0 on success,
 // -1 if the text is missing or is not a positive whole number.
@@ -22,6 +24,7 @@ int parse_job_id(const char *text, uint32_t *id);
 void show_nodes_reply(const void *payload, uint32_t len);
 void show_submit_reply(const void *payload, uint32_t len);
 void show_status_reply(const void *payload, uint32_t len);
+void show_crons_reply(const void *payload, uint32_t len);
 
 // MSG_LOG_DATA carries a piece of job output, MSG_LOG_END closes the request.
 // show_log_end returns 1 if it closed an open request, 0 for a stale message.
