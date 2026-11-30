@@ -85,6 +85,8 @@ void dispatch_msg(int idx, const msg_hdr_t *h, const void *p) {
         if (h->type == MSG_NODES) handle_nodes(idx);
         else handle_status(idx, h, p);
         break;
+    case MSG_W_NEED_BINARY:  sched_need_binary(idx, h, p); break;
+    case MSG_W_CACHE_REPORT: sched_cache_report(idx, h, p); break;
     default:
         if (c->type == CONN_UNKNOWN) { conn_close(idx, "message before login"); return; }
         log_line("SCHEDULER", "Unhandled message type %u", h->type);

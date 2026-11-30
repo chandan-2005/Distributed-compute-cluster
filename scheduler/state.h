@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "protocol.h"
 
+#define MAX_HASHES 128
 #define MAX_CONNS    256
 #define MAX_WORKERS  64
 #define MAX_JOBS     65536
@@ -38,6 +39,8 @@ typedef struct {
     uint32_t preemptible, group_id;
     job_state_t state;
     long long submit_ms;
+    char      sha[SHA_FIELD_LEN];   /* content hash of path, "" if not a file */
+    long long bin_mtime, bin_size;  /* so we only rehash when the file changes */
     uint32_t attempt;
     uint32_t worker_id;             /* 0 = none */
     uint32_t cur_ram_mb, peak_ram_mb, page_faults, cpu_time_ms;
@@ -49,6 +52,8 @@ typedef struct {
     uint32_t id;
     int      conn_idx;
     worker_state_t state;
+    char     hashes[MAX_HASHES][SHA_FIELD_LEN];   /* binaries this worker has cached */
+    uint32_t nhashes;
     uint32_t cores_total, cores_free;
     uint32_t ram_total, ram_free;
     uint32_t gpu_total, gpu_free;
