@@ -24,6 +24,11 @@ int cache_find(const char *sha, char *path, size_t size);
 //copies a cached program to dest (the job's own directory)
 int cache_copy(const char *src, const char *dest);
 
+//deletes least recently used programs until the folder fits its size
+//limit. keep_sha and the programs of the worker's jobs are never deleted.
+//returns how many programs were deleted
+int cache_evict(const WorkerState *worker, const char *keep_sha);
+
 //fills out with the hash of every cached program, returns how many
 int cache_list(char (*out)[SHA_FIELD_LEN], int max);
 

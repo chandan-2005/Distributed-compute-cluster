@@ -300,6 +300,8 @@ static int handle_binary(WorkerState *worker,
         log_worker(worker->worker_id,
                    "Job %u: could not cache %s: %s.",
                    job->job_id, job->exec_name, strerror(errno));
+    else if (cache_evict(worker, hdr.sha) > 0)
+        cache_send_report(worker);
 
     job->status = WJOB_RECEIVED;
 

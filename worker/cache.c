@@ -16,8 +16,18 @@
 #define DEFAULT_CACHE_DIR "cache"
 #define SHA_HEX_LEN 40
 #define TMP_SUFFIX ".tmp"
+#define DEFAULT_CACHE_MB 512
+
+#ifdef __APPLE__
+#define MTIME_SEC(st) ((st).st_mtimespec.tv_sec)
+#define MTIME_NSEC(st) ((st).st_mtimespec.tv_nsec)
+#else
+#define MTIME_SEC(st) ((st).st_mtim.tv_sec)
+#define MTIME_NSEC(st) ((st).st_mtim.tv_nsec)
+#endif
 
 static char cache_dir[PATH_MAX];
+static long long cache_limit_bytes;
 
 static int valid_sha(const char *sha)
 {
@@ -58,6 +68,14 @@ int cache_init(void)
                    dir, strerror(errno));
         return -1;
     }
+
+    long long mb = DEFAULT_CACHE_MB;
+    const char *size = getenv("OSN_CACHE_SIZE_MB");
+
+    if (size != NULL && atoll(size) > 0)
+        mb = atoll(size);
+
+    cache_limit_bytes = mb * 1024 * 1024;
 
     //an absolute path keeps working even if the working directory changes
     if (realpath(dir, cache_dir) == NULL)
@@ -221,6 +239,85 @@ int cache_copy(const char *src, const char *dest)
     utimes(src, NULL);
 
     return 0;
+}
+
+//true if a job on this worker needs the program with this hash
+static int in_use(const WorkerState *worker, const char *sha)
+{
+    for (const Job *job = worker->jobs; job != NULL; job = job->next) {
+        if (job->is_file && strcmp(job->sha, sha) == 0)
+            return 1;
+    }
+
+    return 0;
+}
+
+int cache_evict(const WorkerState *worker, const char *keep_sha)
+{
+    int evicted = 0;
+
+    for (;;) {
+        DIR *dir = opendir(cache_dir);
+
+        if (dir == NULL)
+            return evicted;
+
+        long long total = 0;
+        char oldest[PATH_MAX] = "";
+        long long oldest_size = 0;
+        struct timespec oldest_time = { 0, 0 };
+        struct dirent *entry;
+
+        while ((entry = readdir(dir)) != NULL) {
+            size_t len = strlen(entry->d_name);
+
+            if (len <= SHA_HEX_LEN + 1 ||
+                entry->d_name[len - SHA_HEX_LEN - 1] != '.')
+                continue;
+
+            const char *sha = entry->d_name + len - SHA_HEX_LEN;
+            char path[PATH_MAX];
+            struct stat st;
+
+            int n = snprintf(path, sizeof(path), "%s/%s",
+                             cache_dir, entry->d_name);
+
+            if (n < 0 || (size_t)n >= sizeof(path) ||
+                !valid_sha(sha) || stat(path, &st) < 0)
+                continue;
+
+            total += st.st_size;
+
+            if (strcmp(sha, keep_sha) == 0 || in_use(worker, sha))
+                continue;
+
+            struct timespec used = { MTIME_SEC(st), MTIME_NSEC(st) };
+
+            if (oldest[0] == '\0' ||
+                used.tv_sec < oldest_time.tv_sec ||
+                (used.tv_sec == oldest_time.tv_sec &&
+                 used.tv_nsec < oldest_time.tv_nsec)) {
+                snprintf(oldest, sizeof(oldest), "%s", path);
+                oldest_size = st.st_size;
+                oldest_time = used;
+            }
+        }
+
+        closedir(dir);
+
+        //fits already, or everything left is protected
+        if (total <= cache_limit_bytes || oldest[0] == '\0')
+            return evicted;
+
+        if (unlink(oldest) < 0)
+            return evicted;
+
+        log_worker(worker->worker_id,
+                   "Cache over its limit, evicted %s (%lld bytes).",
+                   strrchr(oldest, '/') + 1, oldest_size);
+
+        evicted++;
+    }
 }
 
 int cache_list(char (*out)[SHA_FIELD_LEN], int max)
