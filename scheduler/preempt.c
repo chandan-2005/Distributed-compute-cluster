@@ -4,6 +4,7 @@
 #include "conn.h"
 #include "jobs.h"
 #include "preempt.h"
+#include "stdlib.h"
 
 #define MAX_CAND 256
 
