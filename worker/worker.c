@@ -587,6 +587,10 @@ int worker_event_loop(WorkerState *worker)
 {
     struct pollfd fds[2];
 
+    //after a restart the scheduler learns what is still in the cache
+    if (cache_send_report(worker) < 0)
+        return LOOP_LOST;
+
     while (!g_stop) {
 
         /* Ctrl+C is handled exactly like the "drain" command. */

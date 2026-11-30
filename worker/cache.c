@@ -222,3 +222,64 @@ int cache_copy(const char *src, const char *dest)
 
     return 0;
 }
+
+int cache_list(char (*out)[SHA_FIELD_LEN], int max)
+{
+    if (cache_dir[0] == '\0')
+        return 0;
+
+    DIR *dir = opendir(cache_dir);
+
+    if (dir == NULL)
+        return 0;
+
+    int count = 0;
+    struct dirent *entry;
+
+    while (count < max && (entry = readdir(dir)) != NULL) {
+        size_t len = strlen(entry->d_name);
+
+        if (len <= SHA_HEX_LEN + 1)
+            continue;
+
+        const char *sha = entry->d_name + len - SHA_HEX_LEN;
+
+        if (sha[-1] != '.')
+            continue;
+
+        char hash[SHA_FIELD_LEN];
+
+        memset(hash, 0, sizeof(hash));
+        memcpy(hash, sha, SHA_HEX_LEN);
+
+        //leftover .tmp files and strangers in the folder are skipped
+        if (!valid_sha(hash))
+            continue;
+
+        memcpy(out[count], hash, SHA_FIELD_LEN);
+        count++;
+    }
+
+    closedir(dir);
+    return count;
+}
+
+int cache_send_report(WorkerState *worker)
+{
+    //the scheduler refuses reports longer than its own table
+    enum { MAX_REPORT = 128 };
+
+    static char hashes[MAX_REPORT][SHA_FIELD_LEN];
+
+    cache_report_t report;
+
+    memset(&report, 0, sizeof(report));
+    report.count = (uint32_t)cache_list(hashes, MAX_REPORT);
+
+    log_worker(worker->worker_id, "Cache holds %u program(s).",
+               report.count);
+
+    return send_msg2(worker->scheduler_fd, MSG_W_CACHE_REPORT,
+                     &report, sizeof(report),
+                     hashes, report.count * SHA_FIELD_LEN);
+}

@@ -24,4 +24,10 @@ int cache_find(const char *sha, char *path, size_t size);
 //copies a cached program to dest (the job's own directory)
 int cache_copy(const char *src, const char *dest);
 
+//fills out with the hash of every cached program, returns how many
+int cache_list(char (*out)[SHA_FIELD_LEN], int max);
+
+//tells the scheduler which programs this worker has
+int cache_send_report(WorkerState *worker);
+
 #endif
