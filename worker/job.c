@@ -407,6 +407,57 @@ static int send_remaining_output(WorkerState *worker, Job *job)
 }
 
 
+//SIGKILLs a running job and reaps it, returns 1 if there was a process
+static int stop_job(WorkerState *worker, Job *job)
+{
+    if (job->pid <= 0)
+        return 0;
+
+    kill_job_process(job, worker->worker_id);
+
+    //SIGKILL cannot be caught, so this returns promptly.
+    //ECHILD means it was already reaped
+    pid_t r;
+
+    do {
+        r = waitpid(job->pid, NULL, 0);
+    } while (r < 0 && errno == EINTR);
+
+    if (r < 0 && errno != ECHILD)
+        log_worker(worker->worker_id,
+                   "waitpid failed for Job %u: %s.",
+                   job->job_id, strerror(errno));
+
+    job->pid = -1;
+    return 1;
+}
+
+//the scheduler took this job's resources and put it back in the queue
+static int handle_preempt(WorkerState *worker, const kill_job_t *msg)
+{
+    Job *job = find_job(worker, msg->job_id);
+
+    if (!job) {
+        log_worker(worker->worker_id,
+                   "Preempt for unknown Job %u ignored.", msg->job_id);
+        return 0;
+    }
+
+    stop_job(worker, job);
+
+    //no final report: preemption is not a result, the job will run again
+    int rc = send_remaining_output(worker, job);
+
+    cleanup_job_directory(job);
+    remove_job(worker, job);
+
+    log_worker(worker->worker_id,
+               "Job %u preempted (killed, it will be queued again).",
+               msg->job_id);
+
+    return rc;
+}
+
 static int handle_cancel(WorkerState *worker,
                          const void *payload,
                          uint32_t len)
@@ -421,9 +472,12 @@ static int handle_cancel(WorkerState *worker,
 
     memcpy(&msg, payload, sizeof(msg));
 
-    /* Preempt / migrate kills belong to Milestones 3 and 4, and the
-     * wall-clock timeout is enforced by the worker itself.  None of them
-     * may be reported as a user cancellation. */
+    if (msg.reason == KILL_PREEMPT)
+        return handle_preempt(worker, &msg);
+
+    /* Migrate kills belong to a later milestone, and the wall-clock
+     * timeout is enforced by the worker itself.  Neither may be
+     * reported as a user cancellation. */
     if (msg.reason != KILL_CANCEL) {
         log_worker(worker->worker_id,
                    "Kill reason %u for Job %u is not supported yet; "
@@ -448,27 +502,8 @@ static int handle_cancel(WorkerState *worker,
         return 0;
     }
 
-    int was_running = (job->pid > 0);
-
-    if (was_running) {
-        /* 1. SIGKILL the whole process group. */
-        kill_job_process(job, worker->worker_id);
-
-        /* 2. Reap it.  SIGKILL cannot be caught, so this returns
-         *    promptly; ECHILD means it was already reaped. */
-        pid_t r;
-
-        do {
-            r = waitpid(job->pid, NULL, 0);
-        } while (r < 0 && errno == EINTR);
-
-        if (r < 0 && errno != ECHILD)
-            log_worker(worker->worker_id,
-                       "waitpid failed for Job %u: %s.",
-                       msg.job_id, strerror(errno));
-
-        job->pid = -1;
-    }
+    /* 1 + 2. SIGKILL the whole process group and reap it. */
+    int was_running = stop_job(worker, job);
 
     uint32_t job_id = job->job_id;
     uint32_t cores  = job->cores;
