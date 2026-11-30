@@ -6,11 +6,13 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <sys/wait.h>
 
 #include "job.h"
 #include "execution.h"
+#include "cache.h"
 #include "../common/log.h"
 
 #define RX_INITIAL_CAPACITY   (64 * 1024)
@@ -280,11 +282,73 @@ static int handle_binary(WorkerState *worker,
 
     make_exec_name(hdr.name, job->exec_name, sizeof(job->exec_name));
 
+    //keep a copy so the next job with this program needs no transfer
+    if (cache_store(job->exec_name, hdr.sha, copy, hdr.size) < 0)
+        log_worker(worker->worker_id,
+                   "Job %u: could not cache %s: %s.",
+                   job->job_id, job->exec_name, strerror(errno));
+
     job->status = WJOB_RECEIVED;
 
     log_worker(worker->worker_id,
                "Job %u binary received (%s, %u bytes).",
                job->job_id, job->exec_name, hdr.size);
+
+    return 0;
+}
+
+//the scheduler says this worker already has the program
+static int handle_cached(WorkerState *worker,
+                         const void *payload,
+                         uint32_t len)
+{
+    if (len != sizeof(sha_ref_t)) {
+        log_worker(worker->worker_id,
+                   "Invalid cached message size (%u bytes).", len);
+        return -1;
+    }
+
+    sha_ref_t ref;
+
+    memcpy(&ref, payload, sizeof(ref));
+    ref.sha[SHA_FIELD_LEN - 1] = '\0';
+
+    Job *job = find_job(worker, ref.job_id);
+
+    if (!job || job->status != WJOB_WAITING_BINARY) {
+        log_worker(worker->worker_id,
+                   "Unexpected cached message for Job %u ignored.",
+                   ref.job_id);
+        return 0;
+    }
+
+    char path[PATH_MAX];
+
+    if (cache_find(ref.sha, path, sizeof(path)) < 0) {
+        //the file is gone: ask for it, the scheduler resends the binary
+        log_worker(worker->worker_id,
+                   "Job %u: cached copy %.8s... is missing, asking for "
+                   "the program.", job->job_id, ref.sha);
+
+        sha_ref_t need;
+
+        memset(&need, 0, sizeof(need));
+        need.job_id = job->job_id;
+        memcpy(need.sha, ref.sha, SHA_FIELD_LEN);
+
+        return send_msg(worker->scheduler_fd, MSG_W_NEED_BINARY,
+                        &need, sizeof(need));
+    }
+
+    make_exec_name(job->path, job->exec_name, sizeof(job->exec_name));
+    memcpy(job->sha, ref.sha, SHA_FIELD_LEN);
+
+    job->from_cache = 1;
+    job->status = WJOB_RECEIVED;
+
+    log_worker(worker->worker_id,
+               "Job %u uses the cached program %.8s...",
+               job->job_id, job->sha);
 
     return 0;
 }
@@ -445,7 +509,9 @@ static int dispatch_message(WorkerState *worker,
     case MSG_S_KILL_JOB:
         return handle_cancel(worker, payload, hdr->len);
 
-    case MSG_S_BINARY_CACHED:   /* Milestone 3 */
+    case MSG_S_BINARY_CACHED:
+        return handle_cached(worker, payload, hdr->len);
+
     case MSG_S_CHECKPOINT:      /* Milestone 4 */
     case MSG_S_MIGRATE_JOB:     /* Milestone 4 */
         log_worker(worker->worker_id,

@@ -49,6 +49,7 @@ typedef struct Job {
     char exec_name[MAX_PATH_LEN];   /* file name inside the job dir      */
     unsigned char *binary;      /* received bytes, until written to disk */
     size_t binary_size;
+    int from_cache;             //1 = copy the program from the cache
 
     // Runtime information
     char job_dir[64];           /* /tmp/osn_job_<JobID>                  */

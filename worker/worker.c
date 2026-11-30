@@ -17,6 +17,7 @@
 #include "worker.h"
 #include "args.h"
 #include "execution.h"
+#include "cache.h"
 #include "discovery.h"
 #include "job.h"
 #include "telemetry.h"
@@ -744,6 +745,8 @@ int main(int argc, char *argv[])
         return 1;
 
     setup_signals();
+
+    cache_init();
 
     if (geteuid() != 0) {
         log_worker(-1,

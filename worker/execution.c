@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 
 #include "execution.h"
+#include "cache.h"
 #include "../common/common.h"
 #include "../common/log.h"
 
@@ -127,7 +128,8 @@ static int stage_binary(Job *job)
     if (!job->is_file)
         return 0;
 
-    if (job->binary == NULL || job->exec_name[0] == '\0') {
+    if ((job->binary == NULL && !job->from_cache) ||
+        job->exec_name[0] == '\0') {
         fail_job(job, "Executable was not received");
         return -1;
     }
@@ -139,6 +141,24 @@ static int stage_binary(Job *job)
     if (n < 0 || (size_t)n >= sizeof(file_path)) {
         fail_job(job, "Executable path too long");
         return -1;
+    }
+
+    if (job->from_cache) {
+        char source[PATH_MAX];
+
+        if (cache_find(job->sha, source, sizeof(source)) < 0) {
+            fail_job(job, "Cached program %.8s... has disappeared",
+                     job->sha);
+            return -1;
+        }
+
+        if (cache_copy(source, file_path) < 0) {
+            fail_job(job, "Could not copy the cached program: %s",
+                     strerror(errno));
+            return -1;
+        }
+
+        goto point_at_copy;
     }
 
     int fd = open(file_path, O_WRONLY | O_CREAT | O_EXCL, 0755);
@@ -176,6 +196,7 @@ static int stage_binary(Job *job)
     job->binary = NULL;
     job->binary_size = 0;
 
+point_at_copy:
     /* Run the copy that now lives in the job directory (cwd). */
     char relative[MAX_PATH_LEN + 3];
 
