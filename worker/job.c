@@ -13,6 +13,7 @@
 #include "job.h"
 #include "execution.h"
 #include "cache.h"
+#include "../common/sha1.h"
 #include "../common/log.h"
 
 #define RX_INITIAL_CAPACITY   (64 * 1024)
@@ -244,6 +245,7 @@ static int handle_binary(WorkerState *worker,
 
     memcpy(&hdr, payload, sizeof(hdr));
     hdr.name[MAX_PATH_LEN - 1] = '\0';
+    hdr.sha[SHA_FIELD_LEN - 1] = '\0';
 
     if ((uint64_t)len != (uint64_t)sizeof(hdr) + hdr.size) {
         log_worker(worker->worker_id,
@@ -282,8 +284,19 @@ static int handle_binary(WorkerState *worker,
 
     make_exec_name(hdr.name, job->exec_name, sizeof(job->exec_name));
 
+    //only cache what really matches its hash, otherwise every later job
+    //with that hash would run the damaged copy
+    char actual[41];
+
+    sha1_hex(copy, hdr.size, actual);
+
+    if (strcmp(actual, hdr.sha) != 0)
+        log_worker(worker->worker_id,
+                   "Job %u: %s does not match its hash (%.8s... instead "
+                   "of %.8s...), not cached.",
+                   job->job_id, job->exec_name, actual, hdr.sha);
     //keep a copy so the next job with this program needs no transfer
-    if (cache_store(job->exec_name, hdr.sha, copy, hdr.size) < 0)
+    else if (cache_store(job->exec_name, hdr.sha, copy, hdr.size) < 0)
         log_worker(worker->worker_id,
                    "Job %u: could not cache %s: %s.",
                    job->job_id, job->exec_name, strerror(errno));
