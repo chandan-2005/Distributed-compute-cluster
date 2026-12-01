@@ -11,6 +11,7 @@
 #include "deps.h"
 #include "preempt.h"
 #include "sha1.h"
+#include "quota.h"
 
 #define SUSPECT_MS 2500    /* ~1 missed heartbeat (2 s) plus jitter margin */
 #define DEAD_MS    6000    /* ~3 missed heartbeats */
@@ -210,13 +211,17 @@ static void send_assignment(job_t *j, worker_t *w)
 
 static void start_job(job_t *j, worker_t *w)
 {
-    w->cores_free -= j->cores; w->ram_free -= j->ram_mb; w->gpu_free -= j->gpu;
+    w->cores_free -= j->cores; 
+    w->ram_free -= j->ram_mb; 
+    w->gpu_free -= j->gpu;
     w->running_jobs++;
     j->worker_id = w->id;
     j->attempt++;
+    
     job_set_state(j, JOB_RUNNING, NULL);
     send_assignment(j, w);
     job_event(j, "Job %u RUNNING on Worker %u.", j->id, w->id);
+    j->quota_logged = 0;
 }
 
 void schedule_pass(void)
@@ -233,6 +238,8 @@ void schedule_pass(void)
         job_t *j = order[k];
         if (preempt_hold_active(j)) continue;
 
+        if (quota_should_skip(j, order, n)) continue;   /* hold -> quota -> match */
+        
         ensure_hash(j);                                     /* needed for the cached tiebreak */
         worker_t *best = NULL, *second = NULL;
         int nq = 0;

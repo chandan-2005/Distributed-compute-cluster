@@ -23,6 +23,7 @@ typedef struct {
     uint32_t    following_job;      /* logs -f target, 0 = none */
 } conn_t;
 
+
 typedef struct {
     uint32_t id;
     char    *out;          /* last 64 KB of output, malloc'd lazily */
@@ -34,15 +35,19 @@ typedef struct {
     char     owner[MAX_USERNAME_LEN];
     char     path[MAX_PATH_LEN];
     char cancel_by[MAX_USERNAME_LEN];   /* set while a cancel kill is in flight */
+    
     long long queued_ms;            /* when it last became QUEUED */
     uint32_t cores, ram_mb, gpu, time_sec, prio;
     uint32_t preemptible, group_id;
     job_state_t state;
+    uint32_t quota_logged;      /* job id we last logged skipping this job for */
+    
     long long submit_ms;
     char      sha[SHA_FIELD_LEN];   /* content hash of path, "" if not a file */
     long long bin_mtime, bin_size;  /* so we only rehash when the file changes */
     uint32_t attempt;
     uint32_t worker_id;             /* 0 = none */
+    
     uint32_t cur_ram_mb, peak_ram_mb, page_faults, cpu_time_ms;
     char     reason[MAX_REASON_LEN];
     unsigned char *ckpt;            /* latest checkpoint, malloc'd, NULL = none */

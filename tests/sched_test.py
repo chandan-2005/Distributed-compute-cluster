@@ -193,3 +193,24 @@ if __name__ == '__main__':
     if '--slow' in sys.argv:
         run('PRIORITY', t_aging)
     print("ALL PASSED")
+
+    def t_quota():
+    a = client('mdot'); b = client('kaush'); w, _ = worker(cores=4)
+    submit(a, cores=3); assert assigned(w) == 1      # mdot holds 75%
+    submit(a, cores=2)                               # job 2 queued
+    submit(b, cores=1)                               # job 3
+    assert assigned(w) == 3                          # kaush runs, mdot's job waits
+    assert state(a, 2)[2] == 0
+
+def t_quota_exactly_half():
+    a = client('mdot'); b = client('kaush'); w, _ = worker(cores=4)
+    submit(a, cores=2); assert assigned(w) == 1      # exactly 50%: not over
+    submit(a, cores=1)                               # job 2
+    submit(b, cores=4)                               # job 3, cannot fit
+    assert assigned(w) == 2                          # mdot's job still runs
+
+def t_quota_nobody_else():
+    a = client('mdot'); w, _ = worker(cores=4)
+    submit(a, cores=3); assert assigned(w) == 1
+    submit(a, cores=1)
+    assert assigned(w) == 2                          # no other user waiting: unchanged
