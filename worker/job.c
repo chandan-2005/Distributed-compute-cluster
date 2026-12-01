@@ -13,6 +13,7 @@
 #include "job.h"
 #include "execution.h"
 #include "cache.h"
+#include "checkpoint.h"
 #include "../common/sha1.h"
 #include "../common/log.h"
 
@@ -512,6 +513,91 @@ static int handle_preempt(WorkerState *worker, const kill_job_t *msg)
     return rc;
 }
 
+//how long a job gets to save its progress after SIGTERM
+#define MIGRATE_GRACE_MS 2000
+
+//the scheduler wants this job to continue on another worker
+static int handle_migrate(WorkerState *worker,
+                          const void *payload,
+                          uint32_t len)
+{
+    if (len != sizeof(kill_job_t)) {
+        log_worker(worker->worker_id,
+                   "Invalid migrate message size (%u bytes).", len);
+        return -1;
+    }
+
+    kill_job_t msg;
+
+    memcpy(&msg, payload, sizeof(msg));
+
+    Job *job = find_job(worker, msg.job_id);
+
+    if (!job || job->status != WJOB_RUNNING || job->pid <= 0) {
+        log_worker(worker->worker_id,
+                   "Migrate for Job %u ignored (not running here).",
+                   msg.job_id);
+        return 0;
+    }
+
+    //SIGTERM first so the job can save its progress, SIGKILL if it is
+    //still there after the grace period
+    if (kill(-job->pid, SIGTERM) < 0)
+        kill(job->pid, SIGTERM);
+
+    int exited = 0;
+
+    for (int waited = 0; waited < MIGRATE_GRACE_MS && !exited; waited += 20) {
+        pid_t r = waitpid(job->pid, NULL, WNOHANG);
+
+        if (r == job->pid || (r < 0 && errno != EINTR))
+            exited = 1;
+        else
+            usleep(20000);
+    }
+
+    if (exited)
+        job->pid = -1;
+    else
+        stop_job(worker, job);
+
+    //the job may have saved one last time while stopping. this goes out
+    //before the report, on the same connection, so the scheduler has it
+    //by the time it moves the job
+    job_done_t done;
+
+    memset(&done, 0, sizeof(done));
+
+    done.job_id = job->job_id;
+    done.final_state = JOB_CANCELLED;
+    done.exit_code = -1;
+    done.term_signal = exited ? SIGTERM : SIGKILL;
+    done.peak_ram_mb = job->peak_ram_mb;
+    snprintf(done.diagnosis, sizeof(done.diagnosis),
+             "Migrated to another worker");
+
+    int rc = 0;
+
+    if (check_checkpoint(worker, job) < 0 ||
+        send_remaining_output(worker, job) < 0 ||
+        send_msg(worker->scheduler_fd, MSG_W_JOB_DONE,
+                 &done, sizeof(done)) < 0) {
+        log_worker(worker->worker_id,
+                   "Could not report the migration of Job %u.",
+                   msg.job_id);
+        rc = -1;
+    }
+
+    cleanup_job_directory(job);
+    remove_job(worker, job);
+
+    log_worker(worker->worker_id,
+               "Job %u stopped for migration (%s).", msg.job_id,
+               exited ? "after SIGTERM" : "needed SIGKILL");
+
+    return rc;
+}
+
 static int handle_cancel(WorkerState *worker,
                          const void *payload,
                          uint32_t len)
@@ -529,9 +615,8 @@ static int handle_cancel(WorkerState *worker,
     if (msg.reason == KILL_PREEMPT)
         return handle_preempt(worker, &msg);
 
-    /* Migrate kills belong to a later milestone, and the wall-clock
-     * timeout is enforced by the worker itself.  Neither may be
-     * reported as a user cancellation. */
+    /* The wall-clock timeout is enforced by the worker itself and must
+     * not be reported as a user cancellation. */
     if (msg.reason != KILL_CANCEL) {
         log_worker(worker->worker_id,
                    "Kill reason %u for Job %u is not supported yet; "
@@ -619,11 +704,8 @@ static int dispatch_message(WorkerState *worker,
     case MSG_S_CHECKPOINT:
         return handle_checkpoint(worker, payload, hdr->len);
 
-    case MSG_S_MIGRATE_JOB:     /* Milestone 4 */
-        log_worker(worker->worker_id,
-                   "Message type %u is not supported yet; ignored.",
-                   hdr->type);
-        return 0;
+    case MSG_S_MIGRATE_JOB:
+        return handle_migrate(worker, payload, hdr->len);
 
     default:
         log_worker(worker->worker_id,

@@ -166,6 +166,7 @@ static void send_assignment(job_t *j, worker_t *w)
     a.time_sec = j->time_sec; a.prio = j->prio;
     a.preemptible = j->preemptible; a.attempt = j->attempt;
     safe_strcpy(a.path, sizeof a.path, j->path);
+    a.has_checkpoint = j->ckpt_number > 0;
 
     char *data = NULL;
     size_t sz = 0;
@@ -180,6 +181,17 @@ static void send_assignment(job_t *j, worker_t *w)
     safe_strcpy(a.sha, sizeof a.sha, sha);
 
     conn_queue(w->conn_idx, MSG_S_ASSIGN_JOB, &a, sizeof a, NULL, 0);
+
+    //a job that ran before carries on from its last checkpoint. it must
+    //arrive after the assignment and before the binary
+    if (a.has_checkpoint) {
+        ckpt_hdr_t c = { j->id, j->ckpt_number, j->ckpt_size };
+        conn_queue(w->conn_idx, MSG_S_CHECKPOINT, &c, sizeof c,
+                   j->ckpt, j->ckpt_size);
+        log_line("SCHEDULER", "Job %u: sending checkpoint #%u (%u bytes) to Worker %u",
+                 j->id, j->ckpt_number, j->ckpt_size, w->id);
+    }
+
     if (!data) return;
 
     if (worker_has(w, sha)) {

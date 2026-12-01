@@ -1,5 +1,6 @@
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "common.h"
 #include "conn.h"
@@ -23,6 +24,12 @@ int queue_len(void) {
 void job_set_state(job_t *j, job_state_t ns, const char *detail) {
     job_state_t old = j->state;
     j->state = ns;
+
+    //a finished job will never restart, so its checkpoint is not needed
+    if (ns == JOB_COMPLETED || ns == JOB_CANCELLED || ns == JOB_FAILED_PERMANENT) {
+        free(j->ckpt);
+        j->ckpt = NULL;
+    }
     if (detail && *detail)
         log_line("SCHEDULER", "Job %u %s -> %s (%s)", j->id,
                  job_state_str(old), job_state_str(ns), detail);
