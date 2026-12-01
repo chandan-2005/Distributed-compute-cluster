@@ -14,6 +14,14 @@ sudo ./worker [<ip> <port>] -cores 4 -ram 2048 [-gpu 1] [-discovery-port 9999]
 ```
 The worker needs sudo for privilege dropping; without it, it warns and runs jobs as the current user.
 
+## Worker environment variables
+
+| Variable | Meaning |
+|---|---|
+| OSN_CACHE_DIR | Folder for the executable cache (default `cache`). Give each worker on one machine its own folder. |
+| OSN_CACHE_SIZE_MB | Size limit of that folder in MB (default 512). The least recently used programs are deleted first. |
+| OSN_CHECKPOINT_DIR | Set by the worker for every job: a folder where the job saves its progress as `state`. Write a temporary file and `rename()` it, so a half-written checkpoint is never read. |
+
 ## Layout
 | Path | Owner | Contents |
 |---|---|---|

@@ -17,6 +17,7 @@
 
 #include "execution.h"
 #include "cache.h"
+#include "checkpoint.h"
 #include "../common/common.h"
 #include "../common/log.h"
 
@@ -275,6 +276,10 @@ static void become_unprivileged(const Job *job)
     if (chown(OUTPUT_FILE, pw->pw_uid, pw->pw_gid) < 0)
         _exit(126);
 
+    //the job writes its checkpoints here
+    if (chown(CHECKPOINT_DIR, pw->pw_uid, pw->pw_gid) < 0)
+        _exit(126);
+
     if (setgroups(0, NULL) < 0)
         _exit(126);
 
@@ -381,6 +386,23 @@ int execute_job(Job *job, int worker_id)
         return -1;
     }
 
+    char ckpt_dir[PATH_MAX];
+
+    checkpoint_path(job, ckpt_dir, sizeof(ckpt_dir));
+
+    if (mkdir(ckpt_dir, 0700) < 0)
+    {
+        int saved = errno;
+
+        fail_job(job, "Could not create the checkpoint directory: %s",
+                 strerror(saved));
+
+        log_worker(worker_id,
+                   "Job %u STARTING -> FAILED (checkpoint directory: %s).",
+                   job->job_id, strerror(saved));
+        return -1;
+    }
+
     if (stage_binary(job) < 0 || open_output_file(job) < 0)
     {
         log_worker(worker_id,
@@ -416,6 +438,11 @@ int execute_job(Job *job, int worker_id)
 
         if (chdir(job->job_dir) < 0)
             _exit(126);
+
+        char ckpt_path[PATH_MAX];
+
+        checkpoint_path(job, ckpt_path, sizeof(ckpt_path));
+        setenv("OSN_CHECKPOINT_DIR", ckpt_path, 1);
 
         become_unprivileged(job);
 
