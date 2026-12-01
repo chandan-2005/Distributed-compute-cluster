@@ -194,7 +194,7 @@ if __name__ == '__main__':
         run('PRIORITY', t_aging)
     print("ALL PASSED")
 
-    def t_quota():
+def t_quota():
     a = client('mdot'); b = client('kaush'); w, _ = worker(cores=4)
     submit(a, cores=3); assert assigned(w) == 1      # mdot holds 75%
     submit(a, cores=2)                               # job 2 queued
@@ -214,3 +214,13 @@ def t_quota_nobody_else():
     submit(a, cores=3); assert assigned(w) == 1
     submit(a, cores=1)
     assert assigned(w) == 2                          # no other user waiting: unchanged
+
+def t_cron():
+    c = client(); w, _ = worker(cores=8)
+    send(c, 2, struct.pack('<256s9I32II', b'ls', 1, 100, 0, 5, 2, 0, 2, 0, 0, *([0]*32), 0))
+    t, p = recv_reply(c, 11)
+    ok, tid = struct.unpack('<iI', p[:8]); assert ok == 0 and tid == 1
+    assert assigned(w) == 1                       # first copy immediately
+    time.sleep(2.3); assert assigned(w) == 2      # next after 2 s, even if job 1 still runs
+    send(c, 9, struct.pack('<I', 1)); recv_reply(c, 18)   # CANCEL_CRON
+    assert assigned(w) is None                    # no more copies
