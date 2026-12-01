@@ -18,6 +18,7 @@
 #include "args.h"
 #include "execution.h"
 #include "cache.h"
+#include "checkpoint.h"
 #include "discovery.h"
 #include "job.h"
 #include "telemetry.h"
@@ -474,6 +475,9 @@ int monitor_jobs(WorkerState *worker)
                 job->last_output_check_ms = now;
 
                 if (forward_output(worker, job, 0) < 0)
+                    return -1;
+
+                if (check_checkpoint(worker, job) < 0)
                     return -1;
             }
         }

@@ -6,8 +6,8 @@
 #include "job.h"
 
 /*
- * Checkpoints (Section 14).  Every job gets a directory of its own,
- * given to it in OSN_CHECKPOINT_DIR, where it can save its progress.
+ * Checkpoints (Section 14).  A job saves its progress by writing
+ * $OSN_CHECKPOINT_DIR/state; the worker notices and sends it on.
  */
 
 #define CHECKPOINT_DIR "checkpoint"
@@ -15,5 +15,9 @@
 
 //absolute path of the job's checkpoint directory
 void checkpoint_path(const Job *job, char *out, size_t size);
+
+//sends the job's checkpoint to the scheduler if it changed since last
+//time. returns -1 only if the scheduler connection failed
+int check_checkpoint(WorkerState *worker, Job *job);
 
 #endif

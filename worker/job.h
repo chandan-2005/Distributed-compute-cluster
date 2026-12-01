@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include <stddef.h>
+#include <sys/stat.h>
 
 #include "../common/protocol.h"  /* MAX_PATH_LEN, SHA_FIELD_LEN, MAX_REASON_LEN, ... */
 
@@ -50,6 +51,10 @@ typedef struct Job {
     unsigned char *binary;      /* received bytes, until written to disk */
     size_t binary_size;
     int from_cache;             //1 = copy the program from the cache
+
+    // Checkpoints (Section 14)
+    uint32_t ckpt_number;       //number of the newest checkpoint
+    struct stat ckpt_seen;      //the state file as it was last sent
 
     // Runtime information
     char job_dir[64];           /* /tmp/osn_job_<JobID>                  */
