@@ -15,5 +15,6 @@ void sched_cancel(int idx, const msg_hdr_t *h, const void *p);
 void sched_drain(int idx);
 void sched_need_binary(int idx, const msg_hdr_t *h, const void *p);
 void sched_cache_report(int idx, const msg_hdr_t *h, const void *p);
+void sched_checkpoint(int idx, const msg_hdr_t *h, const void *p);
 
 #endif

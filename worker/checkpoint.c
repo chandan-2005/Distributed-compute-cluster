@@ -3,6 +3,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <limits.h>
 #include <sys/stat.h>
 
@@ -33,6 +34,49 @@ static int already_seen(const Job *job, const struct stat *st)
            job->ckpt_seen.st_size == st->st_size &&
            MTIME_SEC(job->ckpt_seen) == MTIME_SEC(*st) &&
            MTIME_NSEC(job->ckpt_seen) == MTIME_NSEC(*st);
+}
+
+int checkpoint_restore(Job *job)
+{
+    if (job->ckpt_data == NULL)
+        return 0;
+
+    char dir[PATH_MAX];
+    char state[PATH_MAX + 16];
+
+    checkpoint_path(job, dir, sizeof(dir));
+    snprintf(state, sizeof(state), "%s/%s", dir, CHECKPOINT_STATE);
+
+    int fd = open(state, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+
+    if (fd < 0)
+        return -1;
+
+    size_t done = 0;
+
+    while (done < job->ckpt_size) {
+        ssize_t w = write(fd, job->ckpt_data + done, job->ckpt_size - done);
+
+        if (w < 0 && errno == EINTR)
+            continue;
+
+        if (w < 0) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+
+        done += (size_t)w;
+    }
+
+    //this is the checkpoint the scheduler already has, do not send it back
+    fstat(fd, &job->ckpt_seen);
+    close(fd);
+
+    free(job->ckpt_data);
+    job->ckpt_data = NULL;
+    return 0;
 }
 
 int check_checkpoint(WorkerState *worker, Job *job)

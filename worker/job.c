@@ -46,6 +46,7 @@ void free_job(Job *job)
 
     free(job->executable_path);
     free(job->binary);
+    free(job->ckpt_data);
     free(job);
 }
 
@@ -193,6 +194,10 @@ static int handle_assign(WorkerState *worker,
         snprintf(job->diagnosis, sizeof(job->diagnosis),
                  "Invalid job assignment (empty path)");
     }
+    else if (msg.has_checkpoint) {
+        //the checkpoint comes first, then the binary if there is one
+        job->status = WJOB_WAITING_CHECKPOINT;
+    }
     else if (job->is_file) {
         job->status = WJOB_WAITING_BINARY;
     }
@@ -221,12 +226,61 @@ static int handle_assign(WorkerState *worker,
                    job->job_id);
     }
 
-    if (msg.has_checkpoint) {
-        /* TODO (Milestone 4): MSG_S_CHECKPOINT follows; restore it. */
+    return 0;
+}
+
+//the saved state of a job that starts again, sent before its program
+static int handle_checkpoint(WorkerState *worker,
+                             const void *payload,
+                             uint32_t len)
+{
+    ckpt_hdr_t hdr;
+
+    if (len < sizeof(hdr)) {
         log_worker(worker->worker_id,
-                   "Job %u has a checkpoint (not supported yet).",
-                   job->job_id);
+                   "Invalid checkpoint message size (%u bytes).", len);
+        return -1;
     }
+
+    memcpy(&hdr, payload, sizeof(hdr));
+
+    if ((uint64_t)len != (uint64_t)sizeof(hdr) + hdr.size) {
+        log_worker(worker->worker_id,
+                   "Job %u: checkpoint size does not match its message.",
+                   hdr.job_id);
+        return -1;
+    }
+
+    Job *job = find_job(worker, hdr.job_id);
+
+    if (!job || job->status != WJOB_WAITING_CHECKPOINT) {
+        log_worker(worker->worker_id,
+                   "Unexpected checkpoint for Job %u ignored.", hdr.job_id);
+        return 0;
+    }
+
+    if (hdr.size > 0) {
+        job->ckpt_data = malloc(hdr.size);
+
+        if (!job->ckpt_data) {
+            job->status = WJOB_FAILED;
+            job->exit_code = -1;
+            snprintf(job->diagnosis, sizeof(job->diagnosis),
+                     "Out of memory while receiving the checkpoint");
+            return 0;
+        }
+
+        memcpy(job->ckpt_data,
+               (const char *)payload + sizeof(hdr), hdr.size);
+    }
+
+    job->ckpt_size = hdr.size;
+    job->ckpt_number = hdr.number;
+    job->status = job->is_file ? WJOB_WAITING_BINARY : WJOB_RECEIVED;
+
+    log_worker(worker->worker_id,
+               "Job %u will resume from checkpoint #%u (%u bytes).",
+               job->job_id, hdr.number, hdr.size);
 
     return 0;
 }
@@ -562,7 +616,9 @@ static int dispatch_message(WorkerState *worker,
     case MSG_S_BINARY_CACHED:
         return handle_cached(worker, payload, hdr->len);
 
-    case MSG_S_CHECKPOINT:      /* Milestone 4 */
+    case MSG_S_CHECKPOINT:
+        return handle_checkpoint(worker, payload, hdr->len);
+
     case MSG_S_MIGRATE_JOB:     /* Milestone 4 */
         log_worker(worker->worker_id,
                    "Message type %u is not supported yet; ignored.",

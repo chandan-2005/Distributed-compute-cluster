@@ -45,7 +45,10 @@ typedef struct {
     uint32_t worker_id;             /* 0 = none */
     uint32_t cur_ram_mb, peak_ram_mb, page_faults, cpu_time_ms;
     char     reason[MAX_REASON_LEN];
-    /* later milestones: deps, output ring buffer, checkpoint, migrated_from */
+    unsigned char *ckpt;            /* latest checkpoint, malloc'd, NULL = none */
+    uint32_t ckpt_size, ckpt_number;
+    long long ckpt_ms;              /* when it arrived */
+    /* later milestones: output ring buffer, migrated_from */
 } job_t;
 
 typedef struct {

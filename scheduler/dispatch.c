@@ -87,6 +87,7 @@ void dispatch_msg(int idx, const msg_hdr_t *h, const void *p) {
         break;
     case MSG_W_NEED_BINARY:  sched_need_binary(idx, h, p); break;
     case MSG_W_CACHE_REPORT: sched_cache_report(idx, h, p); break;
+    case MSG_W_CHECKPOINT:   sched_checkpoint(idx, h, p); break;
     default:
         if (c->type == CONN_UNKNOWN) { conn_close(idx, "message before login"); return; }
         log_line("SCHEDULER", "Unhandled message type %u", h->type);
@@ -227,6 +228,11 @@ static void handle_status(int idx, const msg_hdr_t *h, const void *p) {
         s.peak_ram_mb = j->peak_ram_mb;
         s.page_faults = j->page_faults; 
         s.cpu_time_ms = j->cpu_time_ms;
+        s.has_checkpoint = j->ckpt_number > 0;
+        s.ckpt_number = j->ckpt_number;
+        s.ckpt_size = j->ckpt_size;
+        if (s.has_checkpoint)
+            s.ckpt_age_sec = (uint32_t)((now_ms() - j->ckpt_ms) / 1000);
         safe_strcpy(s.reason, sizeof s.reason, j->reason);
         s.ndeps = j->ndeps;
         memcpy(s.dep_ids, j->dep_ids, sizeof s.dep_ids);

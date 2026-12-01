@@ -276,8 +276,12 @@ static void become_unprivileged(const Job *job)
     if (chown(OUTPUT_FILE, pw->pw_uid, pw->pw_gid) < 0)
         _exit(126);
 
-    //the job writes its checkpoints here
+    //the job writes its checkpoints here, and reads a restored one
     if (chown(CHECKPOINT_DIR, pw->pw_uid, pw->pw_gid) < 0)
+        _exit(126);
+
+    if (chown(CHECKPOINT_DIR "/" CHECKPOINT_STATE,
+              pw->pw_uid, pw->pw_gid) < 0 && errno != ENOENT)
         _exit(126);
 
     if (setgroups(0, NULL) < 0)
@@ -390,11 +394,11 @@ int execute_job(Job *job, int worker_id)
 
     checkpoint_path(job, ckpt_dir, sizeof(ckpt_dir));
 
-    if (mkdir(ckpt_dir, 0700) < 0)
+    if (mkdir(ckpt_dir, 0700) < 0 || checkpoint_restore(job) < 0)
     {
         int saved = errno;
 
-        fail_job(job, "Could not create the checkpoint directory: %s",
+        fail_job(job, "Could not set up the checkpoint directory: %s",
                  strerror(saved));
 
         log_worker(worker_id,

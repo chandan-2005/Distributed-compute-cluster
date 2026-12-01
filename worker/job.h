@@ -15,6 +15,7 @@
 typedef enum {
     WJOB_RECEIVED,         /* fully assigned, ready to fork            */
     WJOB_WAITING_BINARY,   /* assignment received, binary still coming */
+    WJOB_WAITING_CHECKPOINT, /* assignment received, checkpoint still coming */
     WJOB_STARTING,
     WJOB_RUNNING,
     WJOB_COMPLETED,        /* exited with code 0, report pending       */
@@ -55,6 +56,8 @@ typedef struct Job {
     // Checkpoints (Section 14)
     uint32_t ckpt_number;       //number of the newest checkpoint
     struct stat ckpt_seen;      //the state file as it was last sent
+    unsigned char *ckpt_data;   //restored state, written before the fork
+    size_t ckpt_size;
 
     // Runtime information
     char job_dir[64];           /* /tmp/osn_job_<JobID>                  */
