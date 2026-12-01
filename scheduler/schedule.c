@@ -219,6 +219,7 @@ static void start_job(job_t *j, worker_t *w)
     j->attempt++;
     
     job_set_state(j, JOB_RUNNING, NULL);
+    j->migrated_from = 0;
     send_assignment(j, w);
     job_event(j, "Job %u RUNNING on Worker %u.", j->id, w->id);
     j->quota_logged = 0;
@@ -243,10 +244,22 @@ void schedule_pass(void)
         ensure_hash(j);                                     /* needed for the cached tiebreak */
         worker_t *best = NULL, *second = NULL;
         int nq = 0;
+
+        //a job that was just migrated avoids the worker it left, unless
+        //no other worker qualifies
+        uint32_t avoid = j->migrated_from;
+        if (avoid) {
+            int other = 0;
+            for (int i = 0; i < nworkers; i++)
+                if (workers[i].id != avoid && qualifies(&workers[i], j))
+                    other = 1;
+            if (!other) avoid = 0;
+        }
+
         for (int i = 0; i < nworkers; i++) 
         {                /* 2. match */
             worker_t *w = &workers[i];
-            if (!qualifies(w, j)) continue;
+            if (!qualifies(w, j) || w->id == avoid) continue;
             nq++;
             if (!best || better(w, best, j)) 
             {
@@ -300,6 +313,29 @@ void sched_job_done(int idx, const msg_hdr_t *h, const void *p)
     if (w->running_jobs) w->running_jobs--;
     j->peak_ram_mb = d.peak_ram_mb;
     safe_strcpy(j->reason, sizeof j->reason, d.diagnosis);
+
+    //a migrated job goes back in the queue. it is not a fault, so the
+    //attempt is not used, like in preemption
+    int moved = j->migrating && !j->cancel_by[0];
+    j->migrating = 0;
+
+    if (moved) {
+        if (j->attempt) j->attempt--;
+        j->reason[0] = '\0';
+        j->queued_ms = now_ms();
+        uint32_t from = j->worker_id;
+        j->migrated_from = from;
+        j->worker_id = 0;
+        job_set_state(j, JOB_QUEUED, "migrated");
+        if (j->ckpt_number)
+            job_event(j, "Job %u stopped on Worker %u and moved back to QUEUED; it resumes from checkpoint #%u.",
+                      j->id, from, j->ckpt_number);
+        else
+            job_event(j, "Job %u stopped on Worker %u and moved back to QUEUED; it has no checkpoint and starts over.",
+                      j->id, from);
+        schedule_pass();
+        return;
+    }
 
     if (j->cancel_by[0]) 
     {
@@ -407,6 +443,7 @@ void sched_worker_dead(worker_t *w, const char *why, int close_conn)
         job_t *j = &jobs[i];
         if (j->state != JOB_RUNNING || j->worker_id != w->id) continue;
         j->worker_id = 0;
+        j->migrating = 0;
         if (j->cancel_by[0]) 
         {                       /* it was being cancelled anyway */
             job_set_state(j, JOB_CANCELLED, "worker died");

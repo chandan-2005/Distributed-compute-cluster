@@ -53,6 +53,8 @@ typedef struct {
     unsigned char *ckpt;            /* latest checkpoint, malloc'd, NULL = none */
     uint32_t ckpt_size, ckpt_number;
     long long ckpt_ms;              /* when it arrived */
+    int migrating;                  /* migrate sent, waiting for the worker to stop it */
+    uint32_t migrated_from;         /* worker it was just moved off, 0 = none */
     /* later milestones: output ring buffer, migrated_from */
 } job_t;
 
