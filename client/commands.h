@@ -10,6 +10,7 @@
 // a reply is now expected, 0 if it finished on its own.
 int cmd_nodes(Session *session, char *args);
 int cmd_cancel(Session *session, char *args);
+int cmd_migrate(Session *session, char *args);
 int cmd_submit(Session *session, char *args);
 int cmd_status(Session *session, char *args);
 int cmd_logs(Session *session, char *args);

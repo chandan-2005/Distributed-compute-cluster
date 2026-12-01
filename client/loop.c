@@ -32,6 +32,7 @@ static const struct {
     { "status", cmd_status },
     { "logs", cmd_logs },
     { "cancel", cmd_cancel },
+    { "migrate", cmd_migrate },
     { "crons", cmd_crons },
     { "cancel-cron", cmd_cancel_cron },
 };
@@ -130,6 +131,7 @@ static void print_help(void) {
     printf("  status  show a job's state and worker: status <job_id>\n");
     printf("  logs    print a job's output: logs <job_id> [-f] (-f follows it live)\n");
     printf("  cancel  cancel a queued, waiting or running job: cancel <job_id>\n");
+    printf("  migrate move a running job to another worker: migrate <job_id>\n");
     printf("  crons   list the recurring job templates\n");
     printf("  cancel-cron  stop a template from spawning jobs: cancel-cron <cron_id>\n");
     printf("  exit    leave the client (also quit, or Ctrl+D)\n");

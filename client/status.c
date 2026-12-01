@@ -78,6 +78,16 @@ void show_status_reply(const void *payload, uint32_t len) {
         printf("[Job %u] Peak RAM: %uMB\n", s.job_id, s.peak_ram_mb);
     }
 
+    if (s.has_checkpoint) {
+        char size[24];
+        if (s.ckpt_size < 1024)
+            snprintf(size, sizeof size, "%u bytes", s.ckpt_size);
+        else
+            snprintf(size, sizeof size, "%.1f KB", s.ckpt_size / 1024.0);
+        printf("[Job %u] Checkpoint: #%u, %s, %us ago\n",
+               s.job_id, s.ckpt_number, size, s.ckpt_age_sec);
+    }
+
     if (s.reason[0] != '\0')
         printf("[Job %u] Reason: %s\n", s.job_id, s.reason);
 }

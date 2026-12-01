@@ -38,6 +38,23 @@ int cmd_cancel(Session *session, char *args) {
     return 1;
 }
 
+int cmd_migrate(Session *session, char *args) {
+    char *id_text = args ? strtok(args, " \t") : NULL;
+    char *extra = id_text ? strtok(NULL, " \t") : NULL;
+
+    id_req_t req;
+    if (extra != NULL || parse_job_id(id_text, &req.id) < 0) {
+        printf("Usage: migrate <job_id>\n");
+        return 0;
+    }
+
+    if (session_send(session, MSG_MIGRATE, &req, sizeof req) < 0) {
+        printf("[Client] Could not send the request to the scheduler.\n");
+        return 0;
+    }
+    return 1;
+}
+
 int cmd_nodes(Session *session, char *args) {
     (void)args;
     if (session_send(session, MSG_NODES, NULL, 0) < 0) {
