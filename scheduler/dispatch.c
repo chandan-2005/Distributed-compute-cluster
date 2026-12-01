@@ -1,12 +1,12 @@
 #include <string.h>
+#include <stdio.h>
 #include "common.h"
 #include "conn.h"
 #include "jobs.h"
 #include "schedule.h"
 #include "logs.h"
 #include "deps.h"
-#include <stdio.h>
-
+#include "cron.h"
 
 
 static uint32_t next_wid = 1001;
@@ -79,6 +79,11 @@ void dispatch_msg(int idx, const msg_hdr_t *h, const void *p) {
     case MSG_W_DRAIN: sched_drain(idx); break;
     case MSG_W_OUTPUT: logs_on_output(idx, h, p); break;
     case MSG_LOGS:     logs_on_request(idx, h, p); break;
+    case MSG_CRONS:
+        if (c->type != CONN_CLIENT) { conn_close(idx, "command before login"); return; }
+        cron_list(idx);
+        break;
+    case MSG_CANCEL_CRON: cron_cancel(idx, h, p); break;
     case MSG_NODES:
     case MSG_STATUS:
         if (c->type != CONN_CLIENT) { conn_close(idx, "command before login"); return; }
@@ -101,6 +106,7 @@ void on_conn_closed(int idx) {
 
     for (uint32_t i = 0; i + 1 < next_job_id; i++)
         if (jobs[i].conn_idx == idx) jobs[i].conn_idx = -1;
+    cron_conn_closed(idx);
 }
 
 static void handle_submit(int idx, const msg_hdr_t *h, const void *p) {
@@ -128,7 +134,6 @@ static void handle_submit(int idx, const msg_hdr_t *h, const void *p) {
     else if (r.ram_mb == 0)                      err = "-ram must be at least 1";
     else if (r.time_sec == 0)                    err = "-time must be at least 1";
     else if (r.prio < 1 || r.prio > 3)           err = "-prio must be 1, 2 or 3";
-    else if (r.every_sec != 0)                   err = "not supported yet";
     else if (next_job_id > MAX_JOBS)             err = "job table full";
 
     if (err) {
@@ -137,6 +142,34 @@ static void handle_submit(int idx, const msg_hdr_t *h, const void *p) {
         conn_queue(idx, MSG_SUBMIT_REPLY, &rep, sizeof rep, NULL, 0);
         return;
     }
+
+    if (r.every_sec != 0) 
+    {
+        if (r.ndeps != 0 || r.ndep_groups != 0) 
+        {
+            rep.ok = SUBMIT_INVALID;
+            safe_strcpy(rep.msg, sizeof rep.msg, "-every cannot be combined with -depends-on");
+        } 
+        else 
+        {
+            uint32_t tid = cron_register(idx, c->username, &r);
+            if (tid == 0) 
+            {
+                rep.ok = SUBMIT_INVALID;
+                safe_strcpy(rep.msg, sizeof rep.msg, "cron template table full");
+            } 
+            else 
+            {
+                rep.ok = SUBMIT_OK;
+                rep.job_id = tid;                       /* template id, not a job id */
+                snprintf(rep.msg, sizeof rep.msg, "Cron template %u registered", tid);
+            }
+        }
+
+        conn_queue(idx, MSG_SUBMIT_REPLY, &rep, sizeof rep, NULL, 0);
+        return;
+    }
+
 
     uint32_t dids[MAX_DEPS], nd = 0;
     char derr[MAX_REASON_LEN];
