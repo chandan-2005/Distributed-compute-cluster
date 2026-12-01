@@ -36,6 +36,9 @@ int show_log_end(const void *payload, uint32_t len);
 // else can be printed. Returns 1 if it printed a newline.
 int logs_end_partial_line(void);
 
+// 1 while logs -f is running, which has no reply deadline.
+int logs_following(void);
+
 // Forgets the open logs request, so late data for it is ignored.
 void logs_abort(void);
 

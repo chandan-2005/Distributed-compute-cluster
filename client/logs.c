@@ -91,6 +91,10 @@ int logs_end_partial_line(void) {
     return 1;
 }
 
+int logs_following(void) {
+    return following;
+}
+
 void logs_abort(void) {
     logs_job = 0;
     following = 0;

@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <poll.h>
+#include <time.h>
 
 #include "loop.h"
 #include "commands.h"
@@ -13,11 +14,14 @@
 
 #define PROMPT "client> "
 #define LINE_MAX_LEN 1024
+#define REPLY_TIMEOUT_MS 10000
 
 static volatile sig_atomic_t got_sigint = 0;
 
 // set while a command has been sent and its reply has not arrived yet
 static int awaiting = 0;
+// when the scheduler last sent something while a reply was pending
+static long long last_activity_ms = 0;
 // set once stdin reached EOF; the client leaves after the last reply
 static int stdin_closed = 0;
 
@@ -56,6 +60,12 @@ static void print_prompt(void) {
     fflush(stdout);
 }
 
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 // Prints a line that arrived while the user may be typing, then brings
 // the prompt back.
 static void print_async(const char *text) {
@@ -89,16 +99,22 @@ static void handle_message(const msg_hdr_t *hdr, const void *payload) {
         handle_event(payload, hdr->len);
         break;
     case MSG_NODES_REPLY:
-        show_nodes_reply(payload, hdr->len);
-        finish_reply();
+        if (awaiting) {
+            show_nodes_reply(payload, hdr->len);
+            finish_reply();
+        }
         break;
     case MSG_SUBMIT_REPLY:
-        show_submit_reply(payload, hdr->len);
-        finish_reply();
+        if (awaiting) {
+            show_submit_reply(payload, hdr->len);
+            finish_reply();
+        }
         break;
     case MSG_STATUS_REPLY:
-        show_status_reply(payload, hdr->len);
-        finish_reply();
+        if (awaiting) {
+            show_status_reply(payload, hdr->len);
+            finish_reply();
+        }
         break;
     case MSG_LOG_DATA:
         show_log_data(payload, hdr->len);
@@ -108,14 +124,18 @@ static void handle_message(const msg_hdr_t *hdr, const void *payload) {
             finish_reply();
         break;
     case MSG_CRONS_REPLY:
-        show_crons_reply(payload, hdr->len);
-        finish_reply();
+        if (awaiting) {
+            show_crons_reply(payload, hdr->len);
+            finish_reply();
+        }
         break;
     case MSG_ERROR:
     case MSG_SIMPLE_REPLY:
         logs_abort();
-        show_simple_reply(payload, hdr->len);
-        finish_reply();
+        if (awaiting) {
+            show_simple_reply(payload, hdr->len);
+            finish_reply();
+        }
         break;
     default:
         break;
@@ -159,8 +179,10 @@ static int handle_line(Session *session, char *line) {
     char *args = strtok(NULL, "");
     for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
         if (strcmp(word, commands[i].name) == 0) {
-            if (commands[i].run(session, args))
+            if (commands[i].run(session, args)) {
                 awaiting = 1;
+                last_activity_ms = now_ms();
+            }
             return 0;
         }
     }
@@ -177,6 +199,7 @@ static int drain_messages(Session *session) {
     int r;
 
     while ((r = session_next(session, &hdr, &payload)) == 1) {
+        last_activity_ms = now_ms();
         handle_message(&hdr, payload);
         free(payload);
     }
@@ -218,7 +241,23 @@ int loop_run(Session *session, ClientConfig *config) {
             { session->fd, POLLIN, 0 },
         };
 
-        int ready = poll(pfds, 2, -1);
+        // a reply that never comes is given up on, except while following logs
+        int wait_ms = -1;
+        if (awaiting && !logs_following()) {
+            long long left = last_activity_ms + REPLY_TIMEOUT_MS - now_ms();
+            wait_ms = left > 0 ? (int)left : 0;
+        }
+
+        int ready = poll(pfds, 2, wait_ms);
+        if (ready == 0) {
+            printf("[Client] No reply from the scheduler after %d seconds.\n",
+                   REPLY_TIMEOUT_MS / 1000);
+            awaiting = 0;
+            logs_abort();
+            if (!stdin_closed)
+                print_prompt();
+            continue;
+        }
         if (ready < 0) {
             if (errno != EINTR)
                 return connection_lost();
