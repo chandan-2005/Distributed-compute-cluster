@@ -1,41 +1,32 @@
 CC      ?= cc
-CFLAGS  := -std=gnu11 -Wall -Wextra -g -pthread -Icommon -Ischeduler -Iworker -Iclient -MMD -MP
+CFLAGS  := -std=gnu11 -Wall -Wextra -g -pthread -Iinclude -MMD -MP
 LDFLAGS := -pthread
 BUILD   := build
-BIN     := bin
 
-COMMON_SRC    := $(wildcard common/*.c)
-SCHEDULER_SRC := $(wildcard scheduler/*.c)
-WORKER_SRC    := $(wildcard worker/*.c)
-CLIENT_SRC    := $(wildcard client/*.c)
+APPS := scheduler worker client
 
-obj = $(patsubst %.c,$(BUILD)/%.o,$(1))
-COMMON_OBJ := $(call obj,$(COMMON_SRC))
+COMMON_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(wildcard src/common/*.c))
 
-.PHONY: all clean scheduler worker client
-all: scheduler worker client
+.PHONY: all clean $(APPS)
+all: $(APPS)
 
-scheduler: $(BIN)/scheduler
-worker:    $(BIN)/worker
-client:    $(BIN)/client
+# The executables are built in the repository root: ./scheduler ./worker ./client
+define app_rule
+$(1): $$(patsubst src/%.c,$$(BUILD)/%.o,$$(wildcard src/$(1)/*.c)) $$(COMMON_OBJ)
+	$$(CC) $$^ -o $$@ $$(LDFLAGS)
 
-$(BIN)/scheduler: $(call obj,$(SCHEDULER_SRC)) $(COMMON_OBJ)
-	@mkdir -p $(BIN)
-	$(CC) $^ -o $@ $(LDFLAGS)
+# each app sees only its own headers (the apps reuse names such as args.h)
+$$(BUILD)/$(1)/%.o: src/$(1)/%.c
+	@mkdir -p $$(dir $$@)
+	$$(CC) $$(CFLAGS) -Iinclude/$(1) -c $$< -o $$@
+endef
+$(foreach a,$(APPS),$(eval $(call app_rule,$(a))))
 
-$(BIN)/worker: $(call obj,$(WORKER_SRC)) $(COMMON_OBJ)
-	@mkdir -p $(BIN)
-	$(CC) $^ -o $@ $(LDFLAGS)
-
-$(BIN)/client: $(call obj,$(CLIENT_SRC)) $(COMMON_OBJ)
-	@mkdir -p $(BIN)
-	$(CC) $^ -o $@ $(LDFLAGS)
-
-$(BUILD)/%.o: %.c
+$(BUILD)/common/%.o: src/common/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -rf $(BUILD) $(BIN)
+	rm -rf $(BUILD) $(APPS) bin
 
 -include $(shell find $(BUILD) -name '*.d' 2>/dev/null)

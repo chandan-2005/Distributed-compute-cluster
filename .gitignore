@@ -1,7 +1,8 @@
-# Compiled executables
-scheduler/scheduler
-worker/worker
-client/client
+# Compiled executables (repo root)
+/scheduler
+/worker
+/client
+/bin/
 
 # Build files
 build/
