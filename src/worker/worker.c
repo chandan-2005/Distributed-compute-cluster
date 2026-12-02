@@ -464,9 +464,22 @@ int monitor_jobs(WorkerState *worker)
 #ifdef __linux__
                 /* A fork bomb usually exits as soon as fork() fails, while its
                  * children are still alive in the job's process group. */
+                int group = 0;
+
+                if (job->kill_reason == 0 && WIFEXITED(status) &&
+                    WEXITSTATUS(status) != 0)
+                    group = job_group_size(job->pid);
+
+                /* the user's whole process count also reflects a limit that was
+                 * hit with zombies of an earlier job still around; on a shared
+                 * (non-root) account other programs inflate it, so there the
+                 * job must also have left several processes behind */
                 if (job->kill_reason == 0 && WIFEXITED(status) &&
                     WEXITSTATUS(status) != 0 &&
-                    job_group_size(job->pid) >= PROCESS_PRESSURE) {
+                    (group >= PROCESS_PRESSURE ||
+                     ((geteuid() == 0 || group >= 8) &&
+                      user_process_count(job_run_uid()) >=
+                          PROCESS_LIMIT_NEAR))) {
                     job->kill_reason = WORKER_KILL_PROCESSES;
                     log_worker(worker->worker_id,
                                "Job %u exceeded the process limit.",

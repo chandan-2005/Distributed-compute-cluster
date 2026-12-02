@@ -2,6 +2,7 @@
 #define SCHEDULE_H
 
 #include "common/protocol.h"
+#include "state.h"
 
 extern int sched_use_priority;                       /* 0 = FIFO, 1 = PRIORITY */
 

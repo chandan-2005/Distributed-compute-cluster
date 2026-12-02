@@ -7,6 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <limits.h>
 
@@ -360,6 +361,14 @@ char *read_file(const char *path, size_t *size_out)
 
     if (!f)
         return NULL;
+
+    //a directory seeks to a huge "size", only regular files are programs
+    struct stat st;
+
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(f);
+        return NULL;
+    }
 
     if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);

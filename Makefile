@@ -7,7 +7,7 @@ APPS := scheduler worker client
 
 COMMON_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(wildcard src/common/*.c))
 
-.PHONY: all clean $(APPS)
+.PHONY: all clean
 all: $(APPS)
 
 # The executables are built in the repository root: ./scheduler ./worker ./client

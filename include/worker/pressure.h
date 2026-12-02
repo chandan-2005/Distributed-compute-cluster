@@ -13,12 +13,21 @@
  */
 
 //a job that has used up its address space limit and is stuck against it
-//(the memory limit is hit when its mapped memory stays at 90% of ram or
-//more and nearly all of it is resident, for 3 checks in a row)
+//(its mapped memory stays within one allocation of ram and at least half
+//of ram is resident, for 3 checks in a row)
 int job_memory_exhausted(Job *job);
 
 //number of live processes in the job's process group
 int job_group_size(pid_t pgid);
+
+//the user jobs run as
+uid_t job_run_uid(void);
+
+//number of processes owned by uid, zombies included (what RLIMIT_NPROC counts)
+int user_process_count(uid_t uid);
+
+//the per-user process count above which a job is considered to have hit its limit
+#define PROCESS_LIMIT_NEAR 60
 
 //a job group this big has run into the per-user process limit
 #define PROCESS_PRESSURE 48

@@ -5,13 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pwd.h>
+#include <sys/stat.h>
 
 #include "pressure.h"
 
-#define MEMORY_PRESSURE_PERCENT 90
 #define MEMORY_PRESSURE_CHECKS 3
 //limits this small are mostly the program's own startup size
-#define MEMORY_MIN_LIMIT_MB 16
+#define MEMORY_MIN_LIMIT_MB 32
 
 #ifdef __linux__
 
@@ -43,17 +44,64 @@ int job_memory_exhausted(Job *job)
 {
     uint64_t limit = job->ram_mb;
 
-    if (limit < MEMORY_MIN_LIMIT_MB || job->pid <= 0)
+    if (job->pid <= 0)
         return 0;
 
-    //cur_ram_mb is the resident size, refreshed by update_job_telemetry()
-    if (mapped_mb(job->pid) * 100 >= limit * MEMORY_PRESSURE_PERCENT &&
-        (uint64_t)job->cur_ram_mb * 100 >= limit * MEMORY_PRESSURE_PERCENT)
+    if (limit < MEMORY_MIN_LIMIT_MB)
+        return 0;
+
+    /* A failed malloc() leaves the job less than one allocation below its
+     * limit: within 10% of it, or 12 MB for small limits. A job sitting there
+     * with half the limit resident is treated as stuck against it.
+     * cur_ram_mb is the resident size, refreshed by update_job_telemetry(). */
+    uint64_t headroom = limit / 10 > 12 ? limit / 10 : 12;
+
+    if (mapped_mb(job->pid) + headroom >= limit &&
+        (uint64_t)job->cur_ram_mb * 2 >= limit)
         job->memory_checks++;
     else
         job->memory_checks = 0;
 
     return job->memory_checks >= MEMORY_PRESSURE_CHECKS;
+}
+
+//the user the worker runs its jobs as: "nobody" when started as root
+uid_t job_run_uid(void)
+{
+    if (geteuid() != 0)
+        return geteuid();
+
+    struct passwd *pw = getpwnam("nobody");
+
+    return pw != NULL ? pw->pw_uid : 0;
+}
+
+//all processes of one user, zombies included: this is what RLIMIT_NPROC counts
+int user_process_count(uid_t uid)
+{
+    DIR *dir = opendir("/proc");
+
+    if (dir == NULL)
+        return 0;
+
+    int count = 0;
+    struct dirent *entry;
+
+    while ((entry = readdir(dir)) != NULL) {
+        char path[320];
+        struct stat st;
+
+        if (!isdigit((unsigned char)entry->d_name[0]))
+            continue;
+
+        snprintf(path, sizeof(path), "/proc/%s", entry->d_name);
+
+        if (stat(path, &st) == 0 && st.st_uid == uid)
+            count++;
+    }
+
+    closedir(dir);
+    return count;
 }
 
 int job_group_size(pid_t pgid)
@@ -112,6 +160,17 @@ int job_group_size(pid_t pgid)
 {
     (void)pgid;
     return 0;
+}
+
+int user_process_count(uid_t uid)
+{
+    (void)uid;
+    return 0;
+}
+
+uid_t job_run_uid(void)
+{
+    return geteuid();
 }
 
 #endif
