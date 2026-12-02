@@ -22,6 +22,7 @@
 #include "discovery.h"
 #include "job.h"
 #include "telemetry.h"
+#include "pressure.h"
 #include "../common/protocol.h"
 #include "../common/common.h"
 #include "../common/net.h"
@@ -253,6 +254,9 @@ static int describe_worker_kill(const Job *job, int sig,
         snprintf(out, size, "Memory limit exceeded (%uMB limit)",
                  job->ram_mb);
         return 1;
+    case WORKER_KILL_PROCESSES:
+        snprintf(out, size, "Resources exceeded (too many processes, limit 64)");
+        return 1;
     case KILL_CANCEL:
         snprintf(out, size, "Cancelled by user request");
         return 1;
@@ -294,7 +298,8 @@ static void record_exit(WorkerState *worker, Job *job, int status)
             snprintf(job->diagnosis, sizeof(job->diagnosis),
                      "Exited with code 126 (job could not be set up: "
                      "permissions, limits or privilege drop failed)");
-        else
+        else if (!describe_worker_kill(job, 0, job->diagnosis,
+                                       sizeof(job->diagnosis)))
             snprintf(job->diagnosis, sizeof(job->diagnosis),
                      "Exited with code %d", job->exit_code);
     }
@@ -381,6 +386,33 @@ static int enforce_limits(WorkerState *worker, Job *job, long long now)
         return 1;
     }
 
+#ifdef __linux__
+    /* RLIMIT_AS only makes malloc() fail, so a job that ignores that and keeps
+     * running is caught here when it sits against its limit. */
+    if (job_memory_exhausted(job)) {
+
+        job->kill_reason = WORKER_KILL_MEMORY;
+
+        log_worker(worker->worker_id,
+                   "Job %u exceeded its %uMB memory limit.",
+                   job->job_id, job->ram_mb);
+
+        kill_job_process(job, worker->worker_id);
+        return 1;
+    }
+
+    if (job_group_size(job->pid) >= PROCESS_PRESSURE) {
+
+        job->kill_reason = WORKER_KILL_PROCESSES;
+
+        log_worker(worker->worker_id,
+                   "Job %u exceeded the process limit.", job->job_id);
+
+        kill_job_process(job, worker->worker_id);
+        return 1;
+    }
+#endif
+
 #ifdef __APPLE__
     /* macOS ignores RLIMIT_AS, so watch resident memory instead.
      * cur_ram_mb (rounded up) was refreshed by update_job_telemetry()
@@ -429,6 +461,19 @@ int monitor_jobs(WorkerState *worker)
 
             if (result == job->pid) {
 
+#ifdef __linux__
+                /* A fork bomb usually exits as soon as fork() fails, while its
+                 * children are still alive in the job's process group. */
+                if (job->kill_reason == 0 && WIFEXITED(status) &&
+                    WEXITSTATUS(status) != 0 &&
+                    job_group_size(job->pid) >= PROCESS_PRESSURE) {
+                    job->kill_reason = WORKER_KILL_PROCESSES;
+                    log_worker(worker->worker_id,
+                               "Job %u exceeded the process limit.",
+                               job->job_id);
+                    kill(-job->pid, SIGKILL);
+                }
+#endif
                 record_exit(worker, job, status);
                 job->pid = -1;
             }

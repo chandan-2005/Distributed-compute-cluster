@@ -21,6 +21,9 @@ int cache_store(const char *name, const char *sha,
 //looks for a program by hash, fills in its path and returns 0 if found
 int cache_find(const char *sha, char *path, size_t size);
 
+//re-hashes a cached program, 0 if its content still matches sha
+int cache_verify(const char *path, const char *sha);
+
 //copies a cached program to dest (the job's own directory)
 int cache_copy(const char *src, const char *dest);
 

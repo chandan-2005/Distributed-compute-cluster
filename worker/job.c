@@ -394,6 +394,15 @@ static int handle_cached(WorkerState *worker,
 
     char path[PATH_MAX];
 
+    if (cache_find(ref.sha, path, sizeof(path)) == 0 &&
+        cache_verify(path, ref.sha) < 0) {
+        //the content does not match its name (damaged file): drop it
+        log_worker(worker->worker_id,
+                   "Job %u: cached copy %.8s... is corrupted, removing it.",
+                   job->job_id, ref.sha);
+        unlink(path);
+    }
+
     if (cache_find(ref.sha, path, sizeof(path)) < 0) {
         //the file is gone: ask for it, the scheduler resends the binary
         log_worker(worker->worker_id,

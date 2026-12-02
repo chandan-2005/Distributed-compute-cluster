@@ -25,6 +25,7 @@ typedef enum {
 
 /* Extra kill reason used only inside the worker (protocol.h has 1..4). */
 #define WORKER_KILL_MEMORY 100
+#define WORKER_KILL_PROCESSES 101
 
 typedef struct Job {
     uint32_t job_id;
@@ -67,6 +68,7 @@ typedef struct Job {
     long long last_output_check_ms;
     long long start_ms;         /* wall-clock start, for the -time limit */
     int kill_reason;            /* 0 = not killed by the worker          */
+    int memory_checks;          /* checks in a row at the memory limit   */
 
     // Result (filled in when the job ends)
     int exit_code;

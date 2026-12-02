@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -12,6 +13,7 @@
 
 #include "cache.h"
 #include "../common/log.h"
+#include "../common/sha1.h"
 
 #define DEFAULT_CACHE_DIR "cache"
 #define SHA_HEX_LEN 40
@@ -171,6 +173,48 @@ int cache_find(const char *sha, char *path, size_t size)
 
     closedir(dir);
     return found;
+}
+
+int cache_verify(const char *path, const char *sha)
+{
+    struct stat st;
+    int fd = open(path, O_RDONLY);
+
+    if (fd < 0)
+        return -1;
+
+    if (fstat(fd, &st) < 0 || st.st_size < 0) {
+        close(fd);
+        return -1;
+    }
+
+    char *data = malloc((size_t)st.st_size + 1);
+    size_t got = 0;
+
+    while (data != NULL && got < (size_t)st.st_size) {
+        ssize_t r = read(fd, data + got, (size_t)st.st_size - got);
+
+        if (r < 0 && errno == EINTR)
+            continue;
+
+        if (r <= 0)
+            break;
+
+        got += (size_t)r;
+    }
+
+    close(fd);
+
+    char hex[41];
+    int ok = data != NULL && got == (size_t)st.st_size;
+
+    if (ok) {
+        sha1_hex(data, got, hex);
+        ok = strncasecmp(hex, sha, SHA_HEX_LEN) == 0;
+    }
+
+    free(data);
+    return ok ? 0 : -1;
 }
 
 int cache_copy(const char *src, const char *dest)
