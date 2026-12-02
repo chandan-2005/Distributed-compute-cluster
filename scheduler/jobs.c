@@ -31,10 +31,10 @@ void job_set_state(job_t *j, job_state_t ns, const char *detail) {
         j->ckpt = NULL;
     }
     if (detail && *detail)
-        log_line("SCHEDULER", "Job %u %s -> %s (%s)", j->id,
+        log_line("[SCHEDULER]", "Job %u %s -> %s (%s)", j->id,
                  job_state_str(old), job_state_str(ns), detail);
     else
-        log_line("SCHEDULER", "Job %u %s -> %s", j->id,
+        log_line("[SCHEDULER]", "Job %u %s -> %s", j->id,
                  job_state_str(old), job_state_str(ns));
 }
 

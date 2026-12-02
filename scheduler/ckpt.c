@@ -26,7 +26,7 @@ void sched_checkpoint(int idx, const msg_hdr_t *h, const void *p)
     job_t *j = job_find(hdr.job_id);
 
     if (!j || j->state != JOB_RUNNING || j->worker_id != c->worker_id) {
-        log_line("SCHEDULER", "Ignoring stale checkpoint for Job %u",
+        log_line("[SCHEDULER]", "Ignoring stale checkpoint for Job %u",
                  hdr.job_id);
         return;
     }
@@ -49,6 +49,6 @@ void sched_checkpoint(int idx, const msg_hdr_t *h, const void *p)
     j->ckpt_number = hdr.number;
     j->ckpt_ms = now_ms();
 
-    log_line("SCHEDULER", "Job %u checkpoint #%u stored (%u bytes)",
+    log_line("[SCHEDULER]", "Job %u checkpoint #%u stored (%u bytes)",
              j->id, hdr.number, hdr.size);
 }

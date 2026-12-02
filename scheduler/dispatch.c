@@ -32,7 +32,7 @@ static void handle_login(int idx, const msg_hdr_t *h, const void *p) {
     c->type = CONN_CLIENT;
     safe_strcpy(c->username, sizeof c->username, r.username);
     conn_queue(idx, MSG_LOGIN_OK, NULL, 0, NULL, 0);
-    log_line("SCHEDULER", "Client '%s' logged in", c->username);
+    log_line("[SCHEDULER]", "Client '%s' logged in", c->username);
 }
 
 static void handle_register(int idx, const msg_hdr_t *h, const void *p) {
@@ -62,7 +62,7 @@ static void handle_register(int idx, const msg_hdr_t *h, const void *p) {
     c->worker_id = w->id;
     register_ok_t ok = { w->id };
     conn_queue(idx, MSG_S_REGISTER_OK, &ok, sizeof ok, NULL, 0);
-    log_line("SCHEDULER", "Worker %u connected. Cores: %u, RAM: %uMB, GPU: %u",
+    log_line("[SCHEDULER]", "Worker %u connected. Cores: %u, RAM: %uMB, GPU: %u",
              w->id, r.cores, r.ram_mb, r.gpu);
     schedule_pass();   /* try to assign jobs to this new worker */
 }
@@ -96,7 +96,7 @@ void dispatch_msg(int idx, const msg_hdr_t *h, const void *p) {
     case MSG_MIGRATE:        sched_migrate(idx, h, p); break;
     default:
         if (c->type == CONN_UNKNOWN) { conn_close(idx, "message before login"); return; }
-        log_line("SCHEDULER", "Unhandled message type %u", h->type);
+        log_line("[SCHEDULER]", "Unhandled message type %u", h->type);
     }
 }
 
@@ -187,7 +187,7 @@ static void handle_submit(int idx, const msg_hdr_t *h, const void *p) {
         rep.ok = SUBMIT_QUEUE_FULL;
         safe_strcpy(rep.msg, sizeof rep.msg, "QUEUE_FULL");
         conn_queue(idx, MSG_SUBMIT_REPLY, &rep, sizeof rep, NULL, 0);
-        log_line("SCHEDULER", "Submit from %s rejected: QUEUE_FULL", c->username);
+        log_line("[SCHEDULER]", "Submit from %s rejected: QUEUE_FULL", c->username);
         return;
     }
 
@@ -218,7 +218,7 @@ static void handle_submit(int idx, const msg_hdr_t *h, const void *p) {
             off += snprintf(rep.msg + off, sizeof rep.msg - off, "%s%u", i ? "," : " ", dids[i]);
     }
     conn_queue(idx, MSG_SUBMIT_REPLY, &rep, sizeof rep, NULL, 0);
-    log_line("SCHEDULER", "Job %u SUBMITTED by %s", j->id, j->owner);
+    log_line("[SCHEDULER]", "Job %u SUBMITTED by %s", j->id, j->owner);
     if (nd) deps_on_job_final(NULL);   /* deps may already be COMPLETED or failed */
     schedule_pass();   /* try to assign this new job to a worker */
 }

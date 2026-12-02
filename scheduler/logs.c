@@ -65,7 +65,7 @@ void logs_on_request(int idx, const msg_hdr_t *h, const void *p) {
         return;
     }
     c->following_job = j->id;
-    log_line("SCHEDULER", "Client '%s' following Job %u logs", c->username, j->id);
+    log_line("[SCHEDULER]", "Client '%s' following Job %u logs", c->username, j->id);
 }
 
 void logs_job_finished(job_t *j) {

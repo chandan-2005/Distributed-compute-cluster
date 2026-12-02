@@ -72,12 +72,31 @@ int main(int argc, char **argv)
         fprintf(stderr, "Algorithm must be FIFO or PRIORITY\n");
         return 1;
     }
-    for (int i = 3; i + 1 < argc; i++)
-        if (!strcmp(argv[i], "-discovery-port")) disc_port = atoi(argv[++i]);
-    if (port <= 0 || port > 65535) 
+    char *end;
+    long p = strtol(argv[1], &end, 10);
+    if (*end || p <= 0 || p > 65535) 
     { 
         fprintf(stderr, "Bad port\n"); 
         return 1; 
+    }
+    port = (int)p;
+    for (int i = 3; i < argc; i++) 
+    {
+        if (!strcmp(argv[i], "-discovery-port") && i + 1 < argc) 
+        {
+            long d = strtol(argv[++i], &end, 10);
+            if (*end || d <= 0 || d > 65535) 
+            {
+                fprintf(stderr, "Bad discovery port\n");
+                return 1;
+            }
+            disc_port = (int)d;
+        } 
+        else 
+        {
+            fprintf(stderr, "Usage: %s <port> <FIFO|PRIORITY> [-discovery-port <port>]\n", argv[0]);
+            return 1;
+        }
     }
 
     sched_use_priority = !strcmp(algo, "PRIORITY");
@@ -87,9 +106,9 @@ int main(int argc, char **argv)
     udp_fd = open_discovery(disc_port);
     if (udp_fd < 0) { perror("discovery bind"); return 1; }
 
-    log_line("SCHEDULER", "Started on port %d. Algorithm: %s", port, algo);
-    log_line("SCHEDULER", "Discovery responder listening on UDP port %d.", disc_port);
-    log_line("SCHEDULER", "Listening for incoming connections...");
+    log_line("[SCHEDULER]", "Started on port %d. Algorithm: %s", port, algo);
+    log_line("[SCHEDULER]", "Discovery responder listening on UDP port %d.", disc_port);
+    log_line("[SCHEDULER]", "Listening for incoming connections...");
     conn_init();     
                               
 

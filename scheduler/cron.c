@@ -44,7 +44,7 @@ uint32_t cron_register(int conn_idx, const char *owner, const submit_req_t *r)
     t->prio = r->prio;
     t->preemptible = r->preemptible; 
     t->group_id = r->group_id;
-    log_line("SCHEDULER", "Cron %u registered by %s: %s every %us",
+    log_line("[SCHEDULER]", "Cron %u registered by %s: %s every %us",
              t->id, t->owner, t->path, t->every_sec);
     return t->id;
 }
@@ -54,7 +54,7 @@ static void inject(cron_t *t, long long now)
     if (next_job_id > MAX_JOBS 
         || queue_len() >= QUEUE_CAPACITY) 
     {
-        log_line("SCHEDULER", "Cron %u run skipped (queue full)", t->id);
+        log_line("[SCHEDULER]", "Cron %u run skipped (queue full)", t->id);
         return;                                  /* retried at the next interval */
     }
     job_t *j = &jobs[next_job_id - 1];
@@ -76,7 +76,7 @@ static void inject(cron_t *t, long long now)
     j->submit_ms = now;
     j->queued_ms = now;
     t->runs++;
-    log_line("SCHEDULER", "Cron %u injected Job %u (run #%u) for %s",
+    log_line("[SCHEDULER]", "Cron %u injected Job %u (run #%u) for %s",
              t->id, j->id, t->runs, t->owner);
     job_event(j, "Cron %u injected Job %u (run #%u).", t->id, j->id, t->runs);
 }
@@ -140,7 +140,7 @@ void cron_cancel(int idx, const msg_hdr_t *h, const void *p)
     else 
     {
         crons[q.id - 1].active = 0;
-        log_line("SCHEDULER", "Cron %u cancelled by %s", q.id, c->username);
+        log_line("[SCHEDULER]", "Cron %u cancelled by %s", q.id, c->username);
         r.ok = 1;
         snprintf(r.msg, sizeof r.msg, "Cron template %u cancelled", q.id);
     }

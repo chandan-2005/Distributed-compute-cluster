@@ -24,7 +24,7 @@ int conn_accept(int listen_fd) {
     if (fd < 0) return -1;
     int slot = -1;
     for (int i = 0; i < MAX_CONNS; i++) if (conns[i].fd < 0) { slot = i; break; }
-    if (slot < 0) { close(fd); log_line("SCHEDULER", "Connection table full"); return -1; }
+    if (slot < 0) { close(fd); log_line("[SCHEDULER]", "Connection table full"); return -1; }
     set_nonblocking(fd);
     memset(&conns[slot], 0, sizeof conns[slot]);
     conns[slot].fd = fd;
@@ -35,7 +35,7 @@ int conn_accept(int listen_fd) {
 void conn_close(int idx, const char *why) {
     conn_t *c = &conns[idx];
     if (c->fd < 0) return;
-    log_line("SCHEDULER", "Connection %d closed (%s)", idx, why);
+    log_line("[SCHEDULER]", "Connection %d closed (%s)", idx, why);
     on_conn_closed(idx);              /* worker death / client cleanup */
     close(c->fd);
     free(c->inbuf);

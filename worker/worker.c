@@ -820,7 +820,7 @@ int main(int argc, char *argv[])
 
         connected_before = 1;
 
-        log_worker(worker.worker_id, "Waiting for jobs...");
+        log_worker(worker.worker_id, "Heartbeat active. Waiting for jobs...");
 
         int result = worker_event_loop(&worker);
 

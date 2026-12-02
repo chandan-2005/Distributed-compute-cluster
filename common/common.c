@@ -8,7 +8,6 @@
 #include <ctype.h>
 
 
-static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
 
 
 

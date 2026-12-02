@@ -76,7 +76,7 @@ worker_t *preempt_for(job_t *j)
         best_w->gpu_free += v->gpu;
 
         if (best_w->running_jobs) best_w->running_jobs--;
-        log_line("SCHEDULER", "Job %u preempted on Worker %u by Job %u",
+        log_line("[SCHEDULER]", "Job %u preempted on Worker %u by Job %u",
                  v->id, best_w->id, j->id);
         v->worker_id = 0;
 

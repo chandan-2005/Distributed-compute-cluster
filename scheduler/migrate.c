@@ -43,17 +43,17 @@ void sched_migrate(int idx, const msg_hdr_t *h, const void *p)
         j->migrating = 1;
         kill_job_t k = { j->id, KILL_MIGRATE };
         conn_queue(w->conn_idx, MSG_S_MIGRATE_JOB, &k, sizeof k, NULL, 0);
-        log_line("SCHEDULER", "Job %u migrate requested by %s (Worker %u)",
+        log_line("[SCHEDULER]", "Job %u migrate requested by %s (Worker %u)",
                  j->id, c->username, w->id);
 
         r.ok = 1;
         if (j->ckpt_number)
             snprintf(r.msg, sizeof r.msg,
-                     "Migrating Job %u off Worker %u. It will resume from checkpoint #%u.",
+                     "[Client] Migrating Job %u off Worker %u. It will resume from checkpoint #%u.",
                      j->id, w->id, j->ckpt_number);
         else
             snprintf(r.msg, sizeof r.msg,
-                     "Migrating Job %u off Worker %u. It has no checkpoint, so it will start over.",
+                     "[Client] Migrating Job %u off Worker %u. It has no checkpoint, so it will start over.",
                      j->id, w->id);
     }
 

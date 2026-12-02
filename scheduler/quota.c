@@ -46,7 +46,7 @@ int quota_should_skip(job_t *j, job_t **order, size_t n)
         if (j->quota_logged != o->id) 
         {                    /* log once per pair */
             j->quota_logged = o->id;
-            log_line("SCHEDULER",
+            log_line("[SCHEDULER]",
                      "Skipping Job %u (user %s, quota exceeded) in favor of Job %u (user %s)",
                      j->id, j->owner, o->id, o->owner);
         }

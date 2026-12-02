@@ -35,6 +35,26 @@ static uint32_t eff_prio(const job_t *j)
     return p < 1 ? 1 : (uint32_t)p;
 }
 
+/* Logs each time a waiting job moves up one priority level (every 10 s in the queue). */
+static void log_aging(job_t **jobs_in_queue, size_t n)
+{
+    for (size_t k = 0; k < n; k++) {
+        job_t *j = jobs_in_queue[k];
+        if (j->aged_epoch_ms != j->queued_ms) {
+            j->aged_epoch_ms = j->queued_ms;
+            j->aged_levels = 0;
+        }
+        long long levels = (pass_now - j->queued_ms) / 10000;
+        long long max_levels = (long long)j->prio - 1;       /* priority never goes below 1 */
+        if (levels > max_levels) levels = max_levels;
+        if (levels <= j->aged_levels) continue;
+        log_line("[SCHEDULER]", "Job %u aged: priority %lld -> %lld (waited %llds)", j->id,
+                 (long long)j->prio - j->aged_levels, (long long)j->prio - levels,
+                 (pass_now - j->queued_ms) / 1000);
+        j->aged_levels = levels;
+    }
+}
+
 static int cmp_fifo(const void *a, const void *b)
 {
     const job_t *x = *(job_t *const *)a, *y = *(job_t *const *)b;
@@ -131,14 +151,14 @@ static void log_choice(const job_t *j, const worker_t *w, const worker_t *o)
 {
     int iw = w->running_jobs == 0, io = o->running_jobs == 0;
     if (iw != io)
-        log_line("SCHEDULER", "Job %u -> Worker %u (chosen over %u: idle vs busy)",
+        log_line("[SCHEDULER]", "Job %u -> Worker %u (chosen over %u: idle vs busy)",
                  j->id, w->id, o->id);
     else if (j->sha[0] && worker_has(w, j->sha) != worker_has(o, j->sha))
-        log_line("SCHEDULER",
+        log_line("[SCHEDULER]",
                  "Job %u -> Worker %u (chosen over %u: binary cached vs not cached, both %s)",
                  j->id, w->id, o->id, iw ? "idle" : "busy");
     else
-        log_line("SCHEDULER", "Job %u -> Worker %u (chosen over %u: CPU %u%% vs %u%%)",
+        log_line("[SCHEDULER]", "Job %u -> Worker %u (chosen over %u: CPU %u%% vs %u%%)",
                  j->id, w->id, o->id, w->cpu_load, o->cpu_load);
 }
 
@@ -155,7 +175,7 @@ static void send_binary(job_t *j, worker_t *w, const char *data, size_t sz, cons
     safe_strcpy(b.name, sizeof b.name, base ? base + 1 : j->path);
     conn_queue(w->conn_idx, MSG_S_BINARY, &b, sizeof b, data, (uint32_t)sz);
     worker_add_hash(w, sha);
-    log_line("SCHEDULER", "Job %u: sent %s (%zu bytes, sha1 %.8s...) -> Worker %u",
+    log_line("[SCHEDULER]", "Job %u: sent %s (%zu bytes, sha1 %.8s...) -> Worker %u",
              j->id, j->path, sz, sha, w->id);
 }
 
@@ -189,7 +209,7 @@ static void send_assignment(job_t *j, worker_t *w)
         ckpt_hdr_t c = { j->id, j->ckpt_number, j->ckpt_size };
         conn_queue(w->conn_idx, MSG_S_CHECKPOINT, &c, sizeof c,
                    j->ckpt, j->ckpt_size);
-        log_line("SCHEDULER", "Job %u: sending checkpoint #%u (%u bytes) to Worker %u",
+        log_line("[SCHEDULER]", "Job %u: sending checkpoint #%u (%u bytes) to Worker %u",
                  j->id, j->ckpt_number, j->ckpt_size, w->id);
     }
 
@@ -201,7 +221,7 @@ static void send_assignment(job_t *j, worker_t *w)
         r.job_id = j->id;
         safe_strcpy(r.sha, sizeof r.sha, sha);
         conn_queue(w->conn_idx, MSG_S_BINARY_CACHED, &r, sizeof r, NULL, 0);
-        log_line("SCHEDULER", "Job %u: %s already cached (sha1 %.8s...) on Worker %u, not sending",
+        log_line("[SCHEDULER]", "Job %u: %s already cached (sha1 %.8s...) on Worker %u, not sending",
                  j->id, j->path, sha, w->id);
     } else {
         send_binary(j, w, data, sz, sha);
@@ -221,7 +241,10 @@ static void start_job(job_t *j, worker_t *w)
     job_set_state(j, JOB_RUNNING, NULL);
     j->migrated_from = 0;
     send_assignment(j, w);
-    job_event(j, "Job %u RUNNING on Worker %u.", j->id, w->id);
+    if (j->attempt > 1)
+        job_event(j, "Job %u (attempt %u) RUNNING on Worker %u.", j->id, j->attempt, w->id);
+    else
+        job_event(j, "Job %u RUNNING on Worker %u.", j->id, w->id);
     j->quota_logged = 0;
 }
 
@@ -232,6 +255,7 @@ void schedule_pass(void)
     for (uint32_t i = 0; i + 1 < next_job_id; i++)          /* 1. QUEUED jobs only */
         if (jobs[i].state == JOB_QUEUED) order[n++] = &jobs[i];
     if (n == 0) return;
+    if (sched_use_priority) log_aging(order, n);
     qsort(order, n, sizeof order[0], sched_use_priority ? cmp_prio : cmp_fifo);
 
     for (size_t k = 0; k < n; k++) 
@@ -282,11 +306,11 @@ void schedule_pass(void)
             break;                                          /* FIFO: oldest blocks the rest */
         }
         if (preempted)
-            log_line("SCHEDULER", "Job %u -> Worker %u (after preemption)", j->id, best->id);
+            log_line("[SCHEDULER]", "Job %u -> Worker %u (after preemption)", j->id, best->id);
         else if (nq > 1)                                    /* 3. choose, and log why */
             log_choice(j, best, second);
         else
-            log_line("SCHEDULER", "Job %u -> Worker %u (only qualifying worker)",
+            log_line("[SCHEDULER]", "Job %u -> Worker %u (only qualifying worker)",
                      j->id, best->id);
         start_job(j, best);
     }
@@ -306,7 +330,7 @@ void sched_job_done(int idx, const msg_hdr_t *h, const void *p)
     worker_t *w = worker_find(c->worker_id);
     job_t *j = job_find(d.job_id);
     if (!w || !j || j->state != JOB_RUNNING || j->worker_id != w->id) {
-        log_line("SCHEDULER", "Ignoring stale result for Job %u", d.job_id);
+        log_line("[SCHEDULER]", "Ignoring stale result for Job %u", d.job_id);
         return;
     }
     w->cores_free += j->cores; w->ram_free += j->ram_mb; w->gpu_free += j->gpu;
@@ -349,7 +373,8 @@ void sched_job_done(int idx, const msg_hdr_t *h, const void *p)
     } else 
     {
         job_set_state(j, JOB_FAILED, d.diagnosis);
-        job_event(j, "Job %u FAILED. Reason: %s", j->id, d.diagnosis);
+        job_event(j, "Job %u FAILED. Reason: %s.", j->id, d.diagnosis);
+        log_line("[ERROR]", "Job %u Failed. Diagnosis: %s.", j->id, d.diagnosis);
     }
     logs_job_finished(j);
     deps_on_job_final(j);
@@ -378,13 +403,13 @@ void sched_need_binary(int idx, const msg_hdr_t *h, const void *p)
     char *data = j->path[0] ? read_file(j->path, &sz) : NULL;
     if (!data) 
     {
-        log_line("SCHEDULER", "Job %u: cannot re-read %s for Worker %u",
+        log_line("[SCHEDULER]", "Job %u: cannot re-read %s for Worker %u",
                  j->id, j->path, w->id);
         return;
     }
     char sha[41];
     sha1_hex(data, sz, sha);
-    log_line("SCHEDULER", "Worker %u lost cached %.8s..., resending for Job %u (no attempt used)",
+    log_line("[SCHEDULER]", "Worker %u lost cached %.8s..., resending for Job %u (no attempt used)",
              w->id, r.sha, j->id);
     send_binary(j, w, data, sz, sha);           /* attempt counter is not touched */
     free(data);
@@ -413,7 +438,7 @@ void sched_cache_report(int idx, const msg_hdr_t *h, const void *p)
         sha[SHA_FIELD_LEN - 1] = '\0';
         worker_add_hash(w, sha);
     }
-    log_line("SCHEDULER", "Worker %u cache report: %u program(s)", w->id, r.count);
+    log_line("[SCHEDULER]", "Worker %u cache report: %u program(s)", w->id, r.count);
 }
 
 /* ---------- failures, heartbeats, drain, cancel ---------- */
@@ -435,7 +460,7 @@ void sched_worker_dead(worker_t *w, const char *why, int close_conn)
 {
     if (w->state == WORKER_DEAD) return;
     w->state = WORKER_DEAD;
-    log_line("SCHEDULER", "Worker %u -> DEAD (%s)", w->id, why);
+    log_line("[SCHEDULER]", "Worker %u -> DEAD (%s)", w->id, why);
     warn_owners(w, "DEAD");
 
     long long now = now_ms();
@@ -451,9 +476,9 @@ void sched_worker_dead(worker_t *w, const char *why, int close_conn)
             logs_job_finished(j);
             continue;
         }
-        job_set_state(j, JOB_LOST, NULL);
         if (j->attempt >= MAX_JOB_ATTEMPTS) 
         {
+            job_set_state(j, JOB_LOST, NULL);
             safe_strcpy(j->reason, sizeof j->reason, "Retry limit reached after worker failures");
             job_set_state(j, JOB_FAILED_PERMANENT, "retry limit reached");
             job_event(j, "Job %u FAILED_PERMANENT after %u attempts.", j->id, j->attempt);
@@ -461,7 +486,9 @@ void sched_worker_dead(worker_t *w, const char *why, int close_conn)
         } 
         else 
         {
-            job_set_state(j, JOB_QUEUED, NULL);      /* requeues never hit the 1024 limit */
+            /* one line for the whole move, as in the document: RUNNING -> LOST -> QUEUED */
+            j->state = JOB_QUEUED;                   /* requeues never hit the 1024 limit */
+            log_line("[SCHEDULER]", "Job %u RUNNING -> LOST -> QUEUED", j->id);
             j->queued_ms = now;
             job_event(j, "Job %u (attempt %u) moved back to QUEUED.", j->id, j->attempt);
         }
@@ -482,8 +509,13 @@ void sched_worker_lost(uint32_t id)
     if (!w || w->state == WORKER_DEAD) return;
     if (w->state == WORKER_DRAINING && w->running_jobs == 0) {   /* clean exit, not a failure */
         w->state = WORKER_DEAD;
-        log_line("SCHEDULER", "Worker %u DRAINING -> DEAD (drain complete, disconnected)", id);
+        log_line("[SCHEDULER]", "Worker %u DRAINING -> DEAD (drain complete, disconnected)", id);
         return;
+    }
+    if (w->state == WORKER_ALIVE) {               /* every worker passes through SUSPECTED on its way to DEAD */
+        w->state = WORKER_SUSPECTED;
+        log_line("[SCHEDULER]", "Worker %u -> SUSPECTED (connection lost)", w->id);
+        warn_owners(w, "SUSPECTED (connection lost)");
     }
     sched_worker_dead(w, "connection lost", 0);   /* socket is already closing */
 }
@@ -502,7 +534,7 @@ void sched_check_workers(void)
         } 
         else if (silent >= SUSPECT_MS && w->state == WORKER_ALIVE) {
             w->state = WORKER_SUSPECTED;
-            log_line("SCHEDULER", "Worker %u -> SUSPECTED (missed heartbeat)", w->id);
+            log_line("[SCHEDULER]", "Worker %u -> SUSPECTED (missed heartbeat)", w->id);
             warn_owners(w, "SUSPECTED (missed heartbeat)");
         }
     }
@@ -526,7 +558,7 @@ void sched_heartbeat(int idx, const msg_hdr_t *h, const void *p)
     w->missed = 0;
     if (w->state == WORKER_SUSPECTED) {
         w->state = WORKER_ALIVE;
-        log_line("SCHEDULER", "Worker %u SUSPECTED -> ALIVE (heartbeat received)", w->id);
+        log_line("[SCHEDULER]", "Worker %u SUSPECTED -> ALIVE (heartbeat received)", w->id);
     }
     const char *t = (const char *)p + sizeof hb;
     for (uint32_t k = 0; k < hb.n_jobs; k++) {
@@ -548,7 +580,7 @@ void sched_drain(int idx)
     if (c->type != CONN_WORKER) return;
     worker_t *w = worker_find(c->worker_id);
     if (!w || w->state == WORKER_DEAD || w->state == WORKER_DRAINING) return;
-    log_line("SCHEDULER", "Worker %u %s -> DRAINING (requested by worker)",
+    log_line("[SCHEDULER]", "Worker %u %s -> DRAINING (requested by worker)",
              w->id, worker_state_str(w->state));
     w->state = WORKER_DRAINING;
 }
@@ -571,7 +603,7 @@ void sched_cancel(int idx, const msg_hdr_t *h, const void *p)
     } else if (j->state == JOB_QUEUED || j->state == JOB_WAITING) {
         const char *old = job_state_str(j->state);
         job_set_state(j, JOB_CANCELLED, NULL);
-        log_line("SCHEDULER", "Job %u cancelled by %s", j->id, c->username);
+        log_line("[SCHEDULER]", "Job %u cancelled by %s", j->id, c->username);
         job_event(j, "Job %u %s -> CANCELLED (requested by %s).", j->id, old, c->username);
         logs_job_finished(j);
         deps_on_job_final(j);
@@ -587,7 +619,7 @@ void sched_cancel(int idx, const msg_hdr_t *h, const void *p)
             safe_strcpy(j->cancel_by, sizeof j->cancel_by, c->username);
             kill_job_t k = { j->id, KILL_CANCEL };
             conn_queue(w->conn_idx, MSG_S_KILL_JOB, &k, sizeof k, NULL, 0);
-            log_line("SCHEDULER", "Job %u RUNNING -> CANCELLED (kill sent, requested by %s)",
+            log_line("[SCHEDULER]", "Job %u RUNNING -> CANCELLED (kill sent, requested by %s)",
                      j->id, c->username);
             r.ok = 1;
             snprintf(r.msg, sizeof r.msg, "Cancel sent for Job %u", j->id);

@@ -41,6 +41,8 @@ typedef struct {
     uint32_t preemptible, group_id;
     job_state_t state;
     uint32_t quota_logged;      /* job id we last logged skipping this job for */
+    long long aged_epoch_ms;    /* queued_ms that aged_levels was counted for */
+    long long aged_levels;      /* aging steps already logged for that wait */
     
     long long submit_ms;
     char      sha[SHA_FIELD_LEN];   /* content hash of path, "" if not a file */
