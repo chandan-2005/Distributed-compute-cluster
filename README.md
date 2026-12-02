@@ -133,19 +133,6 @@ sudo OSN_CACHE_DIR=/tmp/cache2 ./worker 127.0.0.1 8080 -cores 2 -ram 1024
 - WSL2 sits behind NAT: other machines cannot reach a worker inside it, and broadcast does not cross it. Pass the scheduler's IP explicitly and check that the worker can reach the scheduler's port (`nc -vz <ip> <port>`).
 - Programs sent to a worker must be built for that worker's operating system and CPU type.
 
-## Testing
-
-The course's sample programs are in `sample_test/` (build them with `make` inside that folder). To submit all of them to the connected workers and check every result:
-
-```
-./scheduler 8080 PRIORITY                              # terminal 1
-sudo OSN_CACHE_DIR=/tmp/c1 ./worker 127.0.0.1 8080 -cores 2 -ram 1024   # terminal 2
-sudo OSN_CACHE_DIR=/tmp/c2 ./worker 127.0.0.1 8080 -cores 2 -ram 1024   # terminal 3
-./run_samples.sh -s 127.0.0.1 -p 8080                  # terminal 4, from the repo root
-```
-
-The script prints a table of expected against actual results and exits with the number of failed checks. Options: `--full` (let `counter` finish its 60 seconds) and `--skip-bombs` (leave out `leak` and `forkbomb`). See `sample_test/TEST.md` for the manual test scenarios.
-
 ## Layout
 
 | Path | Contents |
