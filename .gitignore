@@ -33,3 +33,5 @@ core.*
 # Temporary files
 *.tmp
 *.temp
+# Local AI development tooling
+.github/modernize/
